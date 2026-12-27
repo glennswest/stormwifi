@@ -10,15 +10,18 @@ wpa_supplicant or iwd code. hostapd is used as a binary, in tests only, as the a
 
 | Issue | State |
 |---|---|
-| #1 the daemon, the supplicant, known networks, the API and the CLI | in progress: source first, then one build and one test round |
+| #1 the daemon, the supplicant, known networks, the API and the CLI | in progress: source done, test guest passes in QEMU; the pve boot waits for stormcentral#2541, then the Surface Go |
 | #2 packaging for Lite and stormdesk | after #1 |
 
 Steps of #1:
 
-- [ ] nl80211 over generic netlink: interfaces, scan, connect, disconnect, keys, events; rfkill
-- [ ] WPA2-Personal: 4-way and group handshake, rekey; WPA3-Personal: SAE, PMF; open; hidden SSIDs
-- [ ] known networks in /var/lib/stormwifi, auto-connect, forget
-- [ ] DHCP hand-off; address, gateway and DNS in the status
-- [ ] the Unix socket API and the `stormwifi` CLI
-- [ ] tests: units, then a QEMU guest with mac80211_hwsim, then the same image on a pve test machine
+- [x] nl80211 over generic netlink: interfaces, scan, connect, disconnect, keys, events; rfkill
+- [x] WPA2-Personal: 4-way and group handshake, rekey; WPA3-Personal: SAE, PMF; open; hidden SSIDs
+- [x] known networks in /var/lib/stormwifi, auto-connect, forget
+- [x] DHCP hand-off; address, gateway and DNS in the status
+- [x] the Unix socket API and the `stormwifi` CLI
+- [x] tests: units, then a QEMU guest with mac80211_hwsim (`deploy/test-guest.sh`, docs/testing.md)
+- [ ] the same disk on skboot1, the pve boot machine: after stormcentral#2541
 - [ ] the Surface Go: needs its Wi-Fi driver and the owner's hands
+
+Gaps left out of #1: #5 (WPA3 on full-MAC drivers), #6 (802.11r), #7 (Enhanced Open).
