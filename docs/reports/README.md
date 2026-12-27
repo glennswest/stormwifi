@@ -1,0 +1,7 @@
+# stormwifi snapshots
+
+One row per stormdesk epic snapshot (stormcentral#2035): this repository's code at its default branch, its agent hours and lines per hour, and its session's work since the snapshot before. Each snapshot's PDF is in glennswest/stormdesk's docs/reports/.
+
+| Snapshot | Day | Rust code | Test functions | Agent hours | Lines per hour | Window (since the last snapshot) |
+|---|---|---|---|---|---|---|
+| [2026-12-26](https://github.com/glennswest/stormdesk/blob/HEAD/docs/reports/stormdesk-size-report-2026-12-26.pdf) | Saturday | 7,957 | 57 | 2.2 | 3,617 | 12 commits, +9028 net / 9,706 added lines in 2.2 h (4,104 net, 4,412 added per hour); claude claude-opus-5-6 |
