@@ -3,4 +3,12 @@
 ## [Unreleased]
 
 ### 2026-12-26
+- **feat:** `stormwifid`: scans and joins over nl80211: open, WPA2-Personal and WPA3-Personal
+  (SAE, protected management frames), hidden networks, new keys while connected, and moving to
+  a stronger access point (#1).
+- **feat:** networks are stored in `/var/lib/stormwifi` and joined again by themselves, by
+  priority and last use; the system's DHCP client gets the address (#1).
+- **feat:** a Unix socket with JSON lines for state, scan results, joining and events
+  (`docs/api.md`), and the command line `stormwifi` on it (#1).
+- **test:** a test guest with simulated radios and hostapd, which also restarts (`docs/testing.md`, #1).
 - **chore:** repository created (owner, 2026-12-26: "yes, create stormwifi").

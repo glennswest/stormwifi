@@ -1,0 +1,29 @@
+# Tests
+
+`deploy/check.sh` runs the format, the unit tests, Clippy and the sweep for stubs. The
+cryptography is tested with the vectors of IEEE 802.11 Annex J and the RFCs, and the
+handshakes against the other side written in the tests.
+
+`deploy/test-guest.sh` does the same and then makes the test guest, a UEFI disk with
+
+- a Linux kernel of Fedora and its `mac80211_hwsim`, four simulated radios,
+- `hostapd` on three of them, each in a network namespace of its own with a DHCP server and
+  an echo server behind it (`test/guest`),
+- `stormwifid` and `stormwifi` as they ship, on the fourth,
+- StormCOS Lite's `dhcp`.
+
+It boots the disk in QEMU. The first program, `test/guest`, prints a JSON line for each
+check. After the first round it restarts the machine, and the second boot has to join by
+itself with what the first one stored. The last line is `STORMWIFI-GUEST: PASS` or `FAIL`.
+
+```sh
+SC_BUILD_OUT=tmp/guest-out.tar.zst SC_BUILD_OUT_TO=tmp/guest-out.tar.zst \
+    sc-build --wait deploy/test-guest.sh
+tar -C tmp -xf tmp/guest-out.tar.zst
+stormcentral testhost boot --image tmp/guest-out/stormwifi-guest.raw --timeout 1500 \
+    --expect "STORMWIFI-GUEST: PASS" --fail "STORMWIFI-GUEST: FAIL" skboot1
+```
+
+The second command boots the same disk on a pve test machine.
+
+The radios are simulated: neither says anything about a real card, its driver or its firmware.

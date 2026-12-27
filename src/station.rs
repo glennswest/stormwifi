@@ -519,7 +519,10 @@ impl Station {
         let ssid = bss.ssid.clone();
         let password = profile.known.password.as_deref();
         let wpa3_only = profile.security == Some(Security::Wpa3);
-        let plan = match ie::plan(bss.capability, &bss.elements, &self.card.abilities, password, wpa3_only) {
+        let steps = self.steps(system);
+        // SAE is a dialogue of ours, for which the driver has to take the steps.
+        let abilities = ie::Abilities { sae: self.card.abilities.sae && steps, ..self.card.abilities.clone() };
+        let plan = match ie::plan(bss.capability, &bss.elements, &abilities, password, wpa3_only) {
             Ok(plan) => plan,
             Err(error) => {
                 let (code, words) = match error {
@@ -540,9 +543,9 @@ impl Station {
             profile.known.password = None;
         }
         if self.kept.as_ref().is_some_and(|kept| kept.0 != ssid) {
+            self.kept = None;
             self.drop_address(system);
         }
-        self.kept = None;
         self.next_scan = None;
         self.changes.status = true;
         self.log(&format!(
@@ -554,11 +557,6 @@ impl Station {
             bss.frequency,
             if plan.hashed { ", hash to element" } else { "" }
         ));
-        let steps = self.steps(system);
-        if plan.akm == Some(ie::AKM_SAE) && !steps {
-            self.refused.add(ssid.clone(), Duration::from_secs(60), Duration::from_secs(1800), now);
-            return self.give_up(ErrorCode::Card, "the card's driver joins by itself, which leaves out WPA3".into(), &ssid);
-        }
         let mut link = Link {
             profile,
             bss,
@@ -631,6 +629,10 @@ impl Station {
             Phase::Authenticate | Phase::Confirm => system.wifi.forget(self.interface.index, &link.bss.bssid),
             _ => system.wifi.leave(self.interface.index, &link.bss.bssid, steps),
         };
+        if let Some(previous) = link.previous.filter(|_| link.phase == Phase::Authenticate) {
+            // It may never have come to leaving the old access point.
+            let _ = system.wifi.leave(self.interface.index, &previous, steps);
+        }
     }
 
     /// Leave for good: the address goes too.
@@ -915,6 +917,7 @@ impl Station {
         let (known, bssid, ssid) = (known.clone(), link.bss.bssid, link.bss.ssid.clone());
         self.log(&format!("joined {} at {}", String::from_utf8_lossy(&ssid), mac_text(&bssid)));
         self.wanted = None;
+        self.kept = None;
         self.error = None;
         self.access_points.remove(&bssid);
         self.refused.remove(&ssid);
@@ -995,7 +998,7 @@ impl Station {
         }
         if due(self.next_scan) {
             self.next_scan = None;
-            if let Err(failure) = self.scan(false, system, now) {
+            if let Err(failure) = self.scan(self.link.is_none(), system, now) {
                 self.log(&failure.message);
             }
         }

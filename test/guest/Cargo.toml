@@ -1,0 +1,15 @@
+[package]
+name = "stormwifi-guest"
+description = "The first program of the test guest: stormwifid with simulated radios against hostapd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+libc.workspace = true
+serde_json.workspace = true
+stormwifi = { path = "../.." }
+
+[lints]
+workspace = true

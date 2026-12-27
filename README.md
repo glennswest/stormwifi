@@ -1,7 +1,58 @@
 # stormwifi
 
-The Wi-Fi sign-in and connection service for StormCOS Lite and stormdesk, in Rust: scans and connects over nl80211, does the WPA2/WPA3-Personal handshakes, remembers networks, and serves a local API for stormdesk's Wi-Fi settings page and top-bar icon.
+The Wi-Fi supplicant and connection service of StormCOS Lite and stormdesk, in Rust. It
+finds networks and joins them over the kernel's nl80211, remembers them, joins them again
+by itself, and has the system's DHCP client get the address. It uses no `wpa_supplicant`,
+no `iwd` and no C code.
 
-Nothing is built yet; the work is in this repo's issues.
+- `stormwifid` is the daemon.
+- `stormwifi` is its command line.
+- The socket behind both is for other programs too: [docs/api.md](docs/api.md).
+
+## What it joins
+
+| Network | |
+|---|---|
+| Open | yes |
+| WPA2-Personal | yes: PSK and PSK-SHA256, with protected management frames if the network has them; a TKIP group key in a mixed network |
+| WPA3-Personal | yes: SAE with group 19, hash-to-element and hunting-and-pecking; also WPA2/WPA3 mixed networks, by WPA3 |
+| Hidden networks | yes, with `--hidden` |
+| Enterprise (802.1X), Enhanced Open (OWE), WEP, WPA with TKIP only | no; the list shows them as ones that cannot be joined |
+
+WPA3 needs a driver that leaves authentication to the daemon, as those on mac80211 do.
+
+## Use
+
+```
+stormwifi list                 the networks in reach
+stormwifi connect NETWORK      join one; it asks for the password
+stormwifi status               the connection, its address and its signal
+stormwifi disconnect           leave, and stay off until the next connect
+stormwifi known                the stored networks
+stormwifi forget NETWORK       remove one
+stormwifi radio off            switch Wi-Fi off
+```
+
+`stormwifi --help` has the rest. `--json` before the command gives the values as JSON.
+
+## Run
+
+`stormwifid` runs as root (it needs `CAP_NET_ADMIN`, `CAP_NET_RAW`, and `/dev/rfkill`) and
+stays in the foreground. It says what happens on its standard output, never a password.
+`stormwifid --help` lists the options; by default
+
+- it listens at `/run/stormwifi/stormwifi.sock`, for root only; `--socket-group` lets a group in,
+- it keeps the networks in `/var/lib/stormwifi`, a file for each, which only root can read,
+- it runs `dhcp INTERFACE` for the address; `--dhcp` names another program with the same
+  arguments, and `--no-dhcp` leaves addresses to something else.
+
+After a start it joins the stored network in reach with the highest priority, and of
+those with the same priority the one used last. Below -70 dBm (`--roam-below`) it looks
+for a stronger access point of the same network and moves there.
+
+## Build and test
+
+`cargo build --release` makes both programs. [docs/testing.md](docs/testing.md) tells of
+the tests, and [docs/design.md](docs/design.md) how it is built up.
 
 MIT licence.

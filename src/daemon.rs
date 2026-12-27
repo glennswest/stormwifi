@@ -1,0 +1,502 @@
+//! The daemon: the interfaces, the clients on the socket, and the loop around them.
+
+use crate::api::{self, Answer, Call, ErrorCode, Event, Failure, Line, Request, State, Status};
+use crate::nl80211::{command, Wifi};
+use crate::rfkill::{Blocked, Rfkill};
+use crate::rtnl::Route;
+use crate::station::{Changes, Options, Station, System};
+use crate::store::Store;
+use crate::sys;
+use std::fs::{self, DirBuilder};
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+/// The longest request, and the most that waits for a client that does not read.
+const LONGEST_LINE: usize = 1 << 16;
+const MOST_WAITING: usize = 1 << 20;
+const MOST_CLIENTS: usize = 64;
+
+pub struct Settings {
+    pub socket: PathBuf,
+    /// The group that may use the socket beside root.
+    pub group: Option<u32>,
+    pub store: PathBuf,
+    /// Only these interfaces; all if there is none.
+    pub interfaces: Vec<String>,
+    pub options: Options,
+}
+
+struct Client {
+    stream: UnixStream,
+    input: Vec<u8>,
+    output: Vec<u8>,
+    subscribed: bool,
+    gone: bool,
+}
+
+impl Client {
+    fn send(&mut self, line: &Line) {
+        let mut text = serde_json::to_vec(line).expect("a line of plain values");
+        text.push(b'\n');
+        self.output.extend_from_slice(&text);
+        self.flush();
+    }
+
+    fn flush(&mut self) {
+        while !self.output.is_empty() {
+            match self.stream.write(&self.output) {
+                Ok(count) => drop(self.output.drain(..count)),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => {
+                    self.gone = true;
+                    return;
+                }
+            }
+        }
+        self.gone |= self.output.len() > MOST_WAITING;
+    }
+
+    /// The whole lines that have come.
+    fn lines(&mut self) -> Vec<Vec<u8>> {
+        let mut buffer = [0; 4096];
+        loop {
+            match self.stream.read(&mut buffer) {
+                Ok(0) => {
+                    self.gone = true;
+                    break;
+                }
+                Ok(count) => self.input.extend_from_slice(&buffer[..count]),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => {
+                    self.gone |= error.kind() != io::ErrorKind::WouldBlock;
+                    break;
+                }
+            }
+            if self.input.len() > LONGEST_LINE {
+                break;
+            }
+        }
+        let mut lines = Vec::new();
+        while let Some(end) = self.input.iter().position(|byte| *byte == b'\n') {
+            lines.push(self.input.drain(..=end).collect());
+        }
+        self.gone |= self.input.len() > LONGEST_LINE;
+        lines
+    }
+}
+
+pub struct Daemon {
+    settings: Settings,
+    system: System,
+    rfkill: Option<Rfkill>,
+    stations: Vec<Station>,
+    listener: UnixListener,
+    clients: Vec<Client>,
+    signals: OwnedFd,
+}
+
+fn listen(path: &Path, group: Option<u32>) -> io::Result<UnixListener> {
+    if let Some(directory) = path.parent() {
+        DirBuilder::new().recursive(true).mode(0o755).create(directory)?;
+    }
+    if UnixStream::connect(path).is_ok() {
+        return Err(io::Error::new(io::ErrorKind::AddrInUse, format!("another daemon listens at {}", path.display())));
+    }
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let listener = UnixListener::bind(path)?;
+    std::os::unix::fs::chown(path, None, group)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(if group.is_some() { 0o660 } else { 0o600 }))?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+impl Daemon {
+    pub fn new(settings: Settings) -> io::Result<Self> {
+        let context = |what: &str| {
+            let what = what.to_string();
+            move |error: io::Error| io::Error::new(error.kind(), format!("{what}: {error}"))
+        };
+        let signals = sys::signals(&[libc::SIGTERM, libc::SIGINT, libc::SIGCHLD])?;
+        let store = Store::open(&settings.store).map_err(context("the stored networks"))?;
+        let system = System {
+            wifi: Wifi::open().map_err(context("nl80211"))?,
+            route: Route::open().map_err(context("rtnetlink"))?,
+            store,
+            options: settings.options.clone(),
+        };
+        let rfkill = match Rfkill::open() {
+            Ok(rfkill) => Some(rfkill),
+            Err(error) => {
+                println!("stormwifid: no radio switches: /dev/rfkill: {error}");
+                None
+            }
+        };
+        let listener = listen(&settings.socket, settings.group).map_err(context("the socket"))?;
+        let mut this = Self { settings, system, rfkill, stations: Vec::new(), listener, clients: Vec::new(), signals };
+        this.find_interfaces(Instant::now());
+        println!("stormwifid: {} ready at {}", env!("CARGO_PKG_VERSION"), this.settings.socket.display());
+        Ok(this)
+    }
+
+    fn blocked(&self) -> Blocked {
+        self.rfkill.as_ref().map(Rfkill::blocked).unwrap_or_default()
+    }
+
+    /// Follow the interfaces that come and go.
+    fn find_interfaces(&mut self, now: Instant) {
+        let found = match self.system.wifi.interfaces() {
+            Ok(found) => found,
+            Err(error) => return eprintln!("stormwifid: the interfaces: {error}"),
+        };
+        let mut gone = false;
+        self.stations.retain(|station| {
+            let stays = found.contains(&station.interface);
+            if !stays {
+                println!("stormwifid: {}: gone", station.interface.name);
+                gone = true;
+            }
+            stays
+        });
+        let blocked = self.blocked().any();
+        for interface in found {
+            let wanted = self.settings.interfaces.is_empty() || self.settings.interfaces.contains(&interface.name);
+            if !wanted || self.stations.iter().any(|station| station.interface == interface) {
+                continue;
+            }
+            let name = interface.name.clone();
+            match Station::new(interface, &mut self.system, blocked, now) {
+                Ok(station) => {
+                    println!("stormwifid: {name}: found");
+                    self.stations.push(station);
+                }
+                Err(error) => eprintln!("stormwifid: {name}: {error}"),
+            }
+        }
+        self.stations.sort_by_key(|station| station.interface.index);
+        if gone && self.stations.is_empty() {
+            let status = self.status(None);
+            self.tell(&Event::Status(Box::new(status)));
+        }
+    }
+
+    pub fn run(mut self) -> io::Result<()> {
+        loop {
+            let now = Instant::now();
+            let timeout = self.stations.iter().filter_map(Station::deadline).min().map_or(-1, |at| {
+                // Rounded up, or the loop would turn until the time has come.
+                i32::try_from(at.saturating_duration_since(now).as_millis() + 1).unwrap_or(i32::MAX)
+            });
+            let mut wanted = vec![(self.signals.as_raw_fd(), false), (self.system.wifi.raw(), false), (self.listener.as_raw_fd(), false)];
+            // poll leaves out a negative one.
+            wanted.push((self.rfkill.as_ref().map_or(-1, Rfkill::raw), false));
+            wanted.extend(self.stations.iter().map(|station| (station.raw(), false)));
+            let first_client = wanted.len();
+            wanted.extend(self.clients.iter().map(|client| (client.stream.as_raw_fd(), !client.output.is_empty())));
+            let ready = sys::poll(&wanted, timeout)?;
+            let now = Instant::now();
+
+            if ready[0] && self.signals(now)? {
+                return self.end();
+            }
+            if ready[1] {
+                self.kernel_events(now);
+            }
+            for (station, ready) in self.stations.iter_mut().zip(&ready[4..first_client]) {
+                if *ready {
+                    station.receive(&mut self.system, now);
+                }
+            }
+            if ready[3] {
+                self.switched(now);
+            }
+            for (at, ready) in ready[first_client..].iter().enumerate() {
+                if *ready {
+                    self.serve(at, now);
+                }
+            }
+            if ready[2] {
+                self.accept();
+            }
+            for station in &mut self.stations {
+                station.tick(&mut self.system, now);
+            }
+            self.tell_changes(now);
+            self.clients.retain(|client| !client.gone);
+        }
+    }
+
+    /// True when it is time to end.
+    fn signals(&mut self, now: Instant) -> io::Result<bool> {
+        let mut end = false;
+        while let Some(signal) = sys::next_signal(&self.signals)? {
+            if signal == libc::SIGCHLD {
+                for station in &mut self.stations {
+                    station.child_ended(&mut self.system, now);
+                }
+            } else {
+                end = true;
+            }
+        }
+        Ok(end)
+    }
+
+    fn end(mut self) -> io::Result<()> {
+        for station in &mut self.stations {
+            station.end(&mut self.system);
+        }
+        println!("stormwifid: ended");
+        fs::remove_file(&self.settings.socket)
+    }
+
+    fn kernel_events(&mut self, now: Instant) {
+        let events = match self.system.wifi.events() {
+            Ok(events) => events,
+            Err(error) => {
+                // Some were lost. The times that each step has find out what went wrong.
+                eprintln!("stormwifid: events of the kernel: {error}");
+                return self.find_interfaces(now);
+            }
+        };
+        for event in events {
+            if matches!(event.command, command::NEW_INTERFACE | command::DELETE_INTERFACE | command::SET_INTERFACE) {
+                self.find_interfaces(now);
+                continue;
+            }
+            for station in self.stations.iter_mut().filter(|station| Some(station.interface.index) == event.interface) {
+                station.event(&event, &mut self.system, now);
+            }
+        }
+    }
+
+    fn switched(&mut self, now: Instant) {
+        let Some(rfkill) = &mut self.rfkill else { return };
+        if let Err(error) = rfkill.receive() {
+            eprintln!("stormwifid: /dev/rfkill: {error}");
+            self.rfkill = None;
+        }
+        let blocked = self.blocked().any();
+        for station in &mut self.stations {
+            station.set_blocked(blocked, &mut self.system, now);
+        }
+    }
+
+    // --- Clients ----------------------------------------------------------------------
+
+    fn accept(&mut self) {
+        while let Ok((stream, _)) = self.listener.accept() {
+            if self.clients.len() >= MOST_CLIENTS || stream.set_nonblocking(true).is_err() {
+                continue;
+            }
+            self.clients.push(Client { stream, input: Vec::new(), output: Vec::new(), subscribed: false, gone: false });
+        }
+    }
+
+    fn serve(&mut self, at: usize, now: Instant) {
+        self.clients[at].flush();
+        for line in self.clients[at].lines() {
+            let answer = match serde_json::from_slice::<Call>(&line) {
+                Ok(call) => {
+                    let id = call.id;
+                    if call.request == Request::Subscribe {
+                        self.clients[at].subscribed = true;
+                    }
+                    match self.answer(call, now) {
+                        Ok(answer) => Line::Answer { id, answer },
+                        Err(error) => Line::Error { id, error },
+                    }
+                }
+                Err(error) => {
+                    // The number may still be readable.
+                    let id = serde_json::from_slice::<serde_json::Value>(&line).ok().and_then(|value| value["id"].as_u64()).unwrap_or(0);
+                    Line::Error { id, error: Failure::new(ErrorCode::BadRequest, error.to_string()) }
+                }
+            };
+            self.clients[at].send(&answer);
+        }
+    }
+
+    fn station(&mut self, name: Option<&str>) -> Option<usize> {
+        match name {
+            Some(name) => self.stations.iter().position(|station| station.interface.name == name),
+            None => (!self.stations.is_empty()).then_some(0),
+        }
+    }
+
+    fn status(&mut self, station: Option<usize>) -> Status {
+        let mut status = match station {
+            Some(at) => self.stations[at].status(&mut self.system),
+            None => Status::default(),
+        };
+        status.interfaces = self.stations.iter().map(|station| station.interface.name.clone()).collect();
+        status.blocked = self.blocked();
+        if station.is_none() && status.blocked.any() {
+            // Some machines take the card away with the switch.
+            status.state = State::Blocked;
+        }
+        status
+    }
+
+    fn known(&self) -> Vec<api::KnownNetwork> {
+        let connected = |ssid: &[u8]| self.stations.iter().any(|station| station.connected_to(ssid));
+        let mut known: Vec<_> = self.system.store.all().iter().collect();
+        known.sort_by_key(|known| std::cmp::Reverse((known.priority, known.last_used)));
+        known.into_iter().map(|known| known.public(connected(&known.ssid()))).collect()
+    }
+
+    fn answer(&mut self, call: Call, now: Instant) -> Result<Answer, Failure> {
+        let at = self.station(call.interface.as_deref());
+        let no_card = || Failure::new(ErrorCode::NoCard, "there is no such Wi-Fi interface");
+        if call.interface.is_some() && at.is_none() {
+            return Err(no_card());
+        }
+        let not_stored = || Failure::new(ErrorCode::NotFound, "the network is not stored");
+        let system = |error: io::Error| Failure::new(ErrorCode::System, format!("the stored networks: {error}"));
+        match call.request {
+            Request::Status => return Ok(Answer::Status(Box::new(self.status(at)))),
+            Request::Networks => {
+                let at = at.ok_or_else(no_card)?;
+                return Ok(Answer::Networks(self.stations[at].networks(&self.system, now)));
+            }
+            Request::Known => return Ok(Answer::Known { known: self.known() }),
+            Request::Subscribe => {}
+            Request::Scan => self.stations[at.ok_or_else(no_card)?].scan(true, &mut self.system, now)?,
+            Request::Connect(connect) => self.stations[at.ok_or_else(no_card)?].connect(&connect, &mut self.system, now)?,
+            Request::Disconnect => self.stations[at.ok_or_else(no_card)?].disconnect(&mut self.system),
+            Request::Forget(name) => {
+                let ssid = name.bytes().ok_or_else(not_stored)?;
+                if !self.system.store.forget(&ssid).map_err(system)? {
+                    return Err(not_stored());
+                }
+                for station in &mut self.stations {
+                    station.forgotten(&ssid, &mut self.system, now);
+                }
+                self.tell_known();
+            }
+            Request::Change(change) => {
+                let mut known = change.name.bytes().and_then(|ssid| self.system.store.get(&ssid).cloned()).ok_or_else(not_stored)?;
+                known.autoconnect = change.autoconnect.unwrap_or(known.autoconnect);
+                known.priority = change.priority.unwrap_or(known.priority);
+                if let Some(password) = change.password {
+                    if password.is_empty() || password.len() > 128 || !known.security.takes_password() {
+                        return Err(Failure::new(ErrorCode::InvalidPassword, "this cannot be the network's password"));
+                    }
+                    known.password = Some(password);
+                }
+                self.system.store.put(known.clone()).map_err(system)?;
+                for station in &mut self.stations {
+                    station.changed(&known, now);
+                }
+                self.tell_known();
+            }
+            Request::Radio { on } => {
+                let rfkill = self.rfkill.as_mut().ok_or_else(|| Failure::new(ErrorCode::System, "this machine has no radio switches"))?;
+                rfkill.block(!on).map_err(|error| Failure::new(ErrorCode::System, format!("/dev/rfkill: {error}")))?;
+                self.switched(now);
+                let blocked = self.blocked();
+                if on && blocked.hard {
+                    return Err(Failure::new(ErrorCode::Blocked, "the switch on the machine has Wi-Fi off"));
+                }
+            }
+        }
+        Ok(Answer::Done)
+    }
+
+    fn tell(&mut self, event: &Event) {
+        for client in self.clients.iter_mut().filter(|client| client.subscribed) {
+            client.send(&Line::Event(event.clone()));
+        }
+    }
+
+    fn tell_known(&mut self) {
+        for station in &mut self.stations {
+            station.changes.known = false;
+        }
+        let known = self.known();
+        self.tell(&Event::Known { known });
+    }
+
+    fn tell_changes(&mut self, now: Instant) {
+        let all: Vec<Changes> = self.stations.iter_mut().map(|station| std::mem::take(&mut station.changes)).collect();
+        let heard = self.clients.iter().any(|client| client.subscribed);
+        if !heard {
+            return;
+        }
+        for (at, changes) in all.iter().enumerate() {
+            if changes.status {
+                let status = self.status(Some(at));
+                self.tell(&Event::Status(Box::new(status)));
+            }
+            if changes.networks {
+                let networks = self.stations[at].networks(&self.system, now);
+                self.tell(&Event::Networks(networks));
+            }
+        }
+        if all.iter().any(|changes| changes.known) {
+            self.tell_known();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pair() -> (Client, UnixStream) {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        (Client { stream: ours, input: Vec::new(), output: Vec::new(), subscribed: false, gone: false }, theirs)
+    }
+
+    #[test]
+    fn lines_come_whole() {
+        let (mut client, mut other) = pair();
+        other.write_all(b"one\ntw").unwrap();
+        assert_eq!(client.lines(), [b"one\n"]);
+        other.write_all(b"o\n\n").unwrap();
+        assert_eq!(client.lines(), [&b"two\n"[..], b"\n"]);
+        assert!(!client.gone);
+        drop(other);
+        assert!(client.lines().is_empty() && client.gone);
+    }
+
+    #[test]
+    fn a_line_without_an_end_and_a_deaf_client_are_let_go() {
+        let (mut client, mut other) = pair();
+        other.set_nonblocking(true).unwrap();
+        for _ in 0..100 {
+            let _ = other.write(&[b'a'; 4096]);
+            client.lines();
+        }
+        assert!(client.gone);
+        let (mut client, _other) = pair();
+        let error = Failure::new(ErrorCode::System, "a".repeat(100_000));
+        for _ in 0..30 {
+            client.send(&Line::Error { id: 1, error: error.clone() });
+        }
+        assert!(client.gone);
+    }
+
+    #[test]
+    fn the_socket_is_for_root_and_the_group() {
+        let directory = std::env::temp_dir().join(format!("sw-{}", std::process::id()));
+        let path = directory.join("s.sock");
+        let mode = || fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let first = listen(&path, None).unwrap();
+        assert_eq!(mode(), 0o600);
+        assert_eq!(listen(&path, None).unwrap_err().kind(), io::ErrorKind::AddrInUse);
+        drop(first);
+        // SAFETY: getgid takes nothing and cannot fail.
+        let group = unsafe { libc::getgid() };
+        let _second = listen(&path, Some(group)).unwrap();
+        assert_eq!(mode(), 0o660);
+        fs::remove_dir_all(&directory).unwrap();
+    }
+}
