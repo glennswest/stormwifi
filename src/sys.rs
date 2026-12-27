@@ -7,7 +7,11 @@ use std::process::Command;
 
 /// The result of a system call, or its error.
 pub fn check(result: libc::c_int) -> io::Result<libc::c_int> {
-    if result < 0 { Err(io::Error::last_os_error()) } else { Ok(result) }
+    if result < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(result)
+    }
 }
 
 /// Take over the new descriptor that a system call returned.
@@ -28,7 +32,10 @@ pub fn random<const N: usize>() -> [u8; N] {
             Ok(count) => filled += count,
             Err(_) => {
                 let error = io::Error::last_os_error();
-                assert!(error.kind() == io::ErrorKind::Interrupted, "getrandom: {error}");
+                assert!(
+                    error.kind() == io::ErrorKind::Interrupted,
+                    "getrandom: {error}"
+                );
             }
         }
     }
@@ -42,7 +49,14 @@ pub fn read(fd: &OwnedFd, buffer: &mut [u8]) -> io::Result<Option<usize>> {
     match usize::try_from(count) {
         Ok(count) => Ok(Some(count)),
         Err(_) => match io::Error::last_os_error() {
-            error if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => Ok(None),
+            error
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                Ok(None)
+            }
             error => Err(error),
         },
     }
@@ -53,7 +67,15 @@ pub fn read(fd: &OwnedFd, buffer: &mut [u8]) -> io::Result<Option<usize>> {
 pub fn poll(wanted: &[(RawFd, bool)], timeout: i32) -> io::Result<Vec<bool>> {
     let mut list: Vec<libc::pollfd> = wanted
         .iter()
-        .map(|(fd, write)| libc::pollfd { fd: *fd, events: if *write { libc::POLLIN | libc::POLLOUT } else { libc::POLLIN }, revents: 0 })
+        .map(|(fd, write)| libc::pollfd {
+            fd: *fd,
+            events: if *write {
+                libc::POLLIN | libc::POLLOUT
+            } else {
+                libc::POLLIN
+            },
+            revents: 0,
+        })
         .collect();
     // SAFETY: the pointer and the count are of `list`.
     match check(unsafe { libc::poll(list.as_mut_ptr(), list.len() as libc::nfds_t, timeout) }) {
@@ -80,8 +102,16 @@ pub fn signals(signals: &[libc::c_int]) -> io::Result<OwnedFd> {
     let set = signal_set(signals);
     // SAFETY: `set` is a valid set.
     unsafe {
-        check(libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()))?;
-        owned(libc::signalfd(-1, &set, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC))
+        check(libc::sigprocmask(
+            libc::SIG_BLOCK,
+            &set,
+            std::ptr::null_mut(),
+        ))?;
+        owned(libc::signalfd(
+            -1,
+            &set,
+            libc::SFD_NONBLOCK | libc::SFD_CLOEXEC,
+        ))
     }
 }
 
@@ -98,7 +128,11 @@ pub fn plain_signals(command: &mut Command) -> &mut Command {
     // SAFETY: sigprocmask may be called between fork and exec.
     unsafe {
         command.pre_exec(move || {
-            check(libc::sigprocmask(libc::SIG_SETMASK, &set, std::ptr::null_mut()))?;
+            check(libc::sigprocmask(
+                libc::SIG_SETMASK,
+                &set,
+                std::ptr::null_mut(),
+            ))?;
             Ok(())
         })
     }
@@ -110,7 +144,13 @@ pub fn peer_user(fd: RawFd) -> io::Result<libc::uid_t> {
     unsafe {
         let mut peer: libc::ucred = std::mem::zeroed();
         let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-        check(libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, std::ptr::from_mut(&mut peer).cast(), &mut length))?;
+        check(libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            std::ptr::from_mut(&mut peer).cast(),
+            &mut length,
+        ))?;
         Ok(peer.uid)
     }
 }

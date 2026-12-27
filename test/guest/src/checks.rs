@@ -19,10 +19,13 @@ use stormwifi::nl80211::Wifi;
 const PASSWORD: &str = "insert_password";
 const OTHER: &str = "other_password";
 const WPA2: &str = "wpa=2\nwpa_key_mgmt=WPA-PSK\nrsn_pairwise=CCMP\nwpa_passphrase=insert_password";
-const WPA3: &str = "wpa=2\nwpa_key_mgmt=SAE\nrsn_pairwise=CCMP\nsae_password=insert_password\nieee80211w=2";
+const WPA3: &str =
+    "wpa=2\nwpa_key_mgmt=SAE\nrsn_pairwise=CCMP\nsae_password=insert_password\nieee80211w=2";
 const AKM_PSK: &str = "00-0f-ac-2";
 const AKM_PSK_SHA256: &str = "00-0f-ac-6";
 const AKM_SAE: &str = "00-0f-ac-8";
+
+type Check = fn(&mut Lab) -> Result<()>;
 
 struct Lab {
     points: Vec<AccessPoint>,
@@ -33,12 +36,19 @@ struct Lab {
 }
 
 fn daemon(options: &[&str]) -> Result<Child> {
-    Command::new("/bin/stormwifid").args(["--interface", "wlan0"]).args(options).spawn().at("stormwifid")
+    Command::new("/bin/stormwifid")
+        .args(["--interface", "wlan0"])
+        .args(options)
+        .spawn()
+        .at("stormwifid")
 }
 
 fn ask(request: Request) -> Result<Answer> {
     let mut client = Client::open(Path::new(SOCKET), None).at(SOCKET)?;
-    client.ask(request).at("the daemon")?.map_err(|failure| failure.message)
+    client
+        .ask(request)
+        .at("the daemon")?
+        .map_err(|failure| failure.message)
 }
 
 fn status() -> Result<Status> {
@@ -71,7 +81,11 @@ fn until(what: &str, seconds: u64, right: impl Fn(&Status) -> bool) -> Result<St
 }
 
 fn is_on(status: &Status, ssid: &str) -> bool {
-    status.state == State::Connected && status.network.as_ref().is_some_and(|name| name.ssid == ssid)
+    status.state == State::Connected
+        && status
+            .network
+            .as_ref()
+            .is_some_and(|name| name.ssid == ssid)
 }
 
 fn at(status: &Status, point: &AccessPoint) -> bool {
@@ -80,13 +94,26 @@ fn at(status: &Status, point: &AccessPoint) -> bool {
 
 /// The command line: its standard output, or what it said was wrong.
 fn cli(words: &[&str], input: &str) -> Result<String> {
-    let mut child =
-        Command::new("/bin/stormwifi").args(words).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().at("stormwifi")?;
+    let mut child = Command::new("/bin/stormwifi")
+        .args(words)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .at("stormwifi")?;
     // A command that does not read it is no fault.
-    let _ = child.stdin.take().expect("a pipe").write_all(format!("{input}\n").as_bytes());
+    let _ = child
+        .stdin
+        .take()
+        .expect("a pipe")
+        .write_all(format!("{input}\n").as_bytes());
     let output = child.wait_with_output().at("stormwifi")?;
     let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-    if output.status.success() { Ok(text(&output.stdout)) } else { Err(text(&output.stderr)) }
+    if output.status.success() {
+        Ok(text(&output.stdout))
+    } else {
+        Err(text(&output.stderr))
+    }
 }
 
 fn join(ssid: &str, password: &str) -> Result<String> {
@@ -96,13 +123,24 @@ fn join(ssid: &str, password: &str) -> Result<String> {
 /// Send bytes through the access point and back, and hear its broadcast.
 fn traffic(point: &AccessPoint) -> Result<()> {
     let voice = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, BROADCAST_PORT)).at("a UDP socket")?;
-    voice.set_read_timeout(Some(Duration::from_secs(5))).at("a timeout")?;
-    let mut stream = TcpStream::connect_timeout(&SocketAddr::from((GATEWAY, ECHO_PORT)), Duration::from_secs(20)).at("the echo")?;
-    stream.set_read_timeout(Some(Duration::from_secs(10))).at("a timeout")?;
+    voice
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .at("a timeout")?;
+    let mut stream = TcpStream::connect_timeout(
+        &SocketAddr::from((GATEWAY, ECHO_PORT)),
+        Duration::from_secs(20),
+    )
+    .at("the echo")?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .at("a timeout")?;
     let mut greeting = vec![0; point.interface.len() + 1];
     stream.read_exact(&mut greeting).at("the echo")?;
     if greeting != format!("{}\n", point.interface).as_bytes() {
-        return Err(format!("the echo is of {}", String::from_utf8_lossy(&greeting)));
+        return Err(format!(
+            "the echo is of {}",
+            String::from_utf8_lossy(&greeting)
+        ));
     }
     for round in 0..64u8 {
         let sent: Vec<u8> = (0..1024u16).map(|at| (at as u8) ^ round).collect();
@@ -114,8 +152,14 @@ fn traffic(point: &AccessPoint) -> Result<()> {
         }
     }
     let mut buffer = [0; 64];
-    let (count, _) = voice.recv_from(&mut buffer).at("no broadcast of the access point")?;
-    if &buffer[..count] == point.interface.as_bytes() { Ok(()) } else { Err("a broadcast of another access point".into()) }
+    let (count, _) = voice
+        .recv_from(&mut buffer)
+        .at("no broadcast of the access point")?;
+    if &buffer[..count] == point.interface.as_bytes() {
+        Ok(())
+    } else {
+        Err("a broadcast of another access point".into())
+    }
 }
 
 fn expect_failure(result: Result<String>, words: &str) -> Result<()> {
@@ -126,7 +170,11 @@ fn expect_failure(result: Result<String>, words: &str) -> Result<()> {
 }
 
 fn ensure(right: bool, what: impl FnOnce() -> String) -> Result<()> {
-    if right { Ok(()) } else { Err(what()) }
+    if right {
+        Ok(())
+    } else {
+        Err(what())
+    }
 }
 
 impl Lab {
@@ -134,9 +182,20 @@ impl Lab {
         let mut wifi = Wifi::open().at("nl80211")?;
         let mut interfaces = wifi.interfaces().at("the interfaces")?;
         interfaces.sort_by(|one, other| one.name.cmp(&other.name));
-        ensure(interfaces.len() == 4 && interfaces[0].name == "wlan0", || format!("not wlan0 to wlan3: {interfaces:?}"))?;
-        let points = interfaces[1..].iter().map(|interface| AccessPoint::new(&mut wifi, interface)).collect::<Result<_>>()?;
-        Ok(Self { points, daemon: None, counts: [0; 3], failed: false })
+        ensure(
+            interfaces.len() == 4 && interfaces[0].name == "wlan0",
+            || format!("not wlan0 to wlan3: {interfaces:?}"),
+        )?;
+        let points = interfaces[1..]
+            .iter()
+            .map(|interface| AccessPoint::new(&mut wifi, interface))
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            points,
+            daemon: None,
+            counts: [0; 3],
+            failed: false,
+        })
     }
 
     fn start_daemon(&mut self, options: &[&str]) -> Result<()> {
@@ -151,17 +210,25 @@ impl Lab {
     }
 
     fn stop_daemon(&mut self) -> Result<()> {
-        let Some(mut daemon) = self.daemon.take() else { return Ok(()) };
+        let Some(mut daemon) = self.daemon.take() else {
+            return Ok(());
+        };
         // SAFETY: a signal to a child that has not been waited for.
         unsafe { libc::kill(daemon.id() as libc::pid_t, libc::SIGTERM) };
         let status = daemon.wait().at("stormwifid")?;
-        ensure(status.success() && !Path::new(SOCKET).exists(), || format!("the daemon ended with {status}"))
+        ensure(status.success() && !Path::new(SOCKET).exists(), || {
+            format!("the daemon ended with {status}")
+        })
     }
 
-    fn check(&mut self, name: &str, check: fn(&mut Self) -> Result<()>) {
+    fn check(&mut self, name: &str, check: Check) {
         let start = Instant::now();
         let result = check(self);
-        let (at, word) = if result.is_ok() { (0, "pass") } else { (1, "fail") };
+        let (at, word) = if result.is_ok() {
+            (0, "pass")
+        } else {
+            (1, "fail")
+        };
         self.counts[at] += 1;
         self.failed = result.is_err();
         if result.is_err() {
@@ -170,7 +237,10 @@ impl Lab {
             }
         }
         let detail = result.err().unwrap_or_default();
-        println!("{}", json!({"test": name, "status": word, "ms": start.elapsed().as_millis() as u64, "detail": detail}));
+        println!(
+            "{}",
+            json!({"test": name, "status": word, "ms": start.elapsed().as_millis() as u64, "detail": detail})
+        );
         // The next one begins with nothing.
         for point in &mut self.points {
             point.stop();
@@ -180,18 +250,31 @@ impl Lab {
 
     fn end(&mut self) -> bool {
         let [pass, fail, skip] = self.counts;
-        println!("{}", json!({"summary": {"pass": pass, "fail": fail, "skip": skip}}));
+        println!(
+            "{}",
+            json!({"summary": {"pass": pass, "fail": fail, "skip": skip}})
+        );
         fail == 0
     }
 
     /// Join a network that is alone in the air, and look at it from both sides.
     fn join_one(&mut self, ssid: &str, lines: &str, akm: Option<&str>) -> Result<()> {
         self.points[0].start(ssid, lines)?;
-        if akm.is_some() { join(ssid, PASSWORD)? } else { cli(&["connect", ssid], "")? };
+        if akm.is_some() {
+            join(ssid, PASSWORD)?
+        } else {
+            cli(&["connect", ssid], "")?
+        };
         let status = status()?;
         ensure(is_on(&status, ssid), || format!("{status:?}"))?;
-        ensure(status.address == Some(format!("{STATION}/24")) && status.gateway == Some(GATEWAY.to_string()), || format!("{status:?}"))?;
-        ensure(status.dns == [GATEWAY.to_string()], || format!("{:?}", status.dns))?;
+        ensure(
+            status.address == Some(format!("{STATION}/24"))
+                && status.gateway == Some(GATEWAY.to_string()),
+            || format!("{status:?}"),
+        )?;
+        ensure(status.dns == [GATEWAY.to_string()], || {
+            format!("{:?}", status.dns)
+        })?;
         if let Some(akm) = akm {
             self.points[0].expect_station(akm)?;
         }
@@ -216,9 +299,24 @@ fn scan(lab: &mut Lab) -> Result<()> {
     until("the end of the first scan", 20, |status| !status.scanning)?;
     let text = cli(&["--json", "list"], "")?;
     let networks: Networks = serde_json::from_str(&text).at(&text)?;
-    let mut found: Vec<_> = networks.networks.iter().map(|network| (network.name.ssid.as_str(), network.security, network.channel, network.signal_dbm)).collect();
+    let mut found: Vec<_> = networks
+        .networks
+        .iter()
+        .map(|network| {
+            (
+                network.name.ssid.as_str(),
+                network.security,
+                network.channel,
+                network.signal_dbm,
+            )
+        })
+        .collect();
     found.sort_by_key(|network| network.2);
-    let expected = [("lab-wpa2", Security::Wpa2, 1, -40), ("lab-wpa3", Security::Wpa3, 6, -40), ("lab-open", Security::Open, 11, -40)];
+    let expected = [
+        ("lab-wpa2", Security::Wpa2, 1, -40),
+        ("lab-wpa3", Security::Wpa3, 6, -40),
+        ("lab-open", Security::Open, 11, -40),
+    ];
     ensure(found == expected, || format!("{found:?}"))?;
     println!("{}", cli(&["list", "--no-scan"], "")?);
     println!("{}", cli(&["status"], "")?);
@@ -235,7 +333,10 @@ fn wrong_password(lab: &mut Lab) -> Result<()> {
         expect_failure(join(ssid, OTHER), "password is wrong")?;
         let status = status()?;
         let error = status.error.as_ref().map(|error| error.code);
-        ensure(status.state != State::Connected && error == Some(ErrorCode::WrongPassword), || format!("{status:?}"))?;
+        ensure(
+            status.state != State::Connected && error == Some(ErrorCode::WrongPassword),
+            || format!("{status:?}"),
+        )?;
     }
     ensure(known()?.is_empty(), || "a wrong password is stored".into())?;
     // And then the right one, at once.
@@ -249,7 +350,10 @@ fn open(lab: &mut Lab) -> Result<()> {
     lab.join_one("lab-open", "", None)?;
     forget_all()?;
     let status = status()?;
-    ensure(status.state == State::Disconnected && status.address.is_none(), || format!("{status:?}"))
+    ensure(
+        status.state == State::Disconnected && status.address.is_none(),
+        || format!("{status:?}"),
+    )
 }
 
 fn wpa2(lab: &mut Lab) -> Result<()> {
@@ -262,13 +366,19 @@ fn wpa2(lab: &mut Lab) -> Result<()> {
     println!("{}", cli(&["status"], "")?);
     println!("{}", cli(&["known"], "")?);
     cli(&["forget", "lab-wpa2"], "")?;
-    ensure(!Path::new(file).exists() && status()?.state == State::Disconnected, || "it is not forgotten".into())
+    ensure(
+        !Path::new(file).exists() && status()?.state == State::Disconnected,
+        || "it is not forgotten".into(),
+    )
 }
 
 fn wpa2_hexadecimal(lab: &mut Lab) -> Result<()> {
     // The PSK itself: of `password` and `IEEE`, from Annex J.4.2 of the standard.
     let psk = stormwifi::hex(&stormwifi::crypto::psk("password", b"IEEE"));
-    lab.points[0].start("IEEE", "wpa=2\nwpa_key_mgmt=WPA-PSK\nrsn_pairwise=CCMP\nwpa_passphrase=password")?;
+    lab.points[0].start(
+        "IEEE",
+        "wpa=2\nwpa_key_mgmt=WPA-PSK\nrsn_pairwise=CCMP\nwpa_passphrase=password",
+    )?;
     join("IEEE", &psk)?;
     traffic(&lab.points[0])?;
     forget_all()
@@ -299,7 +409,11 @@ fn wpa3_hashing(lab: &mut Lab) -> Result<()> {
 
 fn wpa3_tokens(lab: &mut Lab) -> Result<()> {
     for way in ["0", "1"] {
-        lab.join_one("lab-wpa3", &format!("{WPA3}\nsae_pwe={way}\nsae_anti_clogging_threshold=0"), Some(AKM_SAE))?;
+        lab.join_one(
+            "lab-wpa3",
+            &format!("{WPA3}\nsae_pwe={way}\nsae_anti_clogging_threshold=0"),
+            Some(AKM_SAE),
+        )?;
         forget_all()?;
     }
     Ok(())
@@ -314,35 +428,56 @@ fn wpa3_256_bits(lab: &mut Lab) -> Result<()> {
 fn transition(lab: &mut Lab) -> Result<()> {
     let lines = WPA2.replace("WPA-PSK", "WPA-PSK SAE") + "\nieee80211w=1\nsae_require_mfp=1";
     lab.join_one("lab-both", &lines, Some(AKM_SAE))?;
-    ensure(known()?[0].security == Security::Wpa2Wpa3, || "not stored as both".into())?;
+    ensure(known()?[0].security == Security::Wpa2Wpa3, || {
+        "not stored as both".into()
+    })?;
     forget_all()
 }
 
 fn hidden(lab: &mut Lab) -> Result<()> {
     lab.points[0].start("lab-hidden", &format!("{WPA2}\nignore_broadcast_ssid=1"))?;
-    cli(&["connect", "lab-hidden", "--hidden", "--password-stdin"], PASSWORD)?;
+    cli(
+        &["connect", "lab-hidden", "--hidden", "--password-stdin"],
+        PASSWORD,
+    )?;
     traffic(&lab.points[0])?;
     ensure(known()?[0].hidden, || "not stored as hidden".into())?;
     // It is found again by itself, by its name.
     lab.start_daemon(&[])?;
-    until("the hidden network", 30, |status| is_on(status, "lab-hidden"))?;
+    until("the hidden network", 30, |status| {
+        is_on(status, "lab-hidden")
+    })?;
     forget_all()
 }
 
 fn rekey(lab: &mut Lab) -> Result<()> {
     for (ssid, lines, akm) in [("lab-wpa2", WPA2, AKM_PSK), ("lab-wpa3", WPA3, AKM_SAE)] {
-        lab.join_one(ssid, &format!("{lines}\nwpa_ptk_rekey=5\nwpa_group_rekey=3"), Some(akm))?;
+        lab.join_one(
+            ssid,
+            &format!("{lines}\nwpa_ptk_rekey=5\nwpa_group_rekey=3"),
+            Some(akm),
+        )?;
         let end = Instant::now() + Duration::from_secs(16);
         while Instant::now() < end {
             traffic(&lab.points[0])?;
             std::thread::sleep(Duration::from_millis(500));
         }
         let status = status()?;
-        ensure(is_on(&status, ssid) && status.error.is_none(), || format!("{status:?}"))?;
+        ensure(is_on(&status, ssid) && status.error.is_none(), || {
+            format!("{status:?}")
+        })?;
         let log = lab.points[0].log();
-        ensure(!log.contains("AP-STA-DISCONNECTED"), || "the station was disconnected".into())?;
-        ensure(log.matches("group key handshake completed").count() >= 3, || "no group key handshakes".into())?;
-        ensure(log.matches("pairwise key handshake completed").count() >= 3, || "no new pairwise keys".into())?;
+        ensure(!log.contains("AP-STA-DISCONNECTED"), || {
+            "the station was disconnected".into()
+        })?;
+        ensure(
+            log.matches("group key handshake completed").count() >= 3,
+            || "no group key handshakes".into(),
+        )?;
+        ensure(
+            log.matches("pairwise key handshake completed").count() >= 3,
+            || "no new pairwise keys".into(),
+        )?;
         forget_all()?;
     }
     Ok(())
@@ -351,13 +486,22 @@ fn rekey(lab: &mut Lab) -> Result<()> {
 fn lease(lab: &mut Lab) -> Result<()> {
     lab.join_one("lab-open", "", None)?;
     let log = format!("/run/dhcp-{}", lab.points[0].interface);
-    let renewals = || fs::read_to_string(&log).unwrap_or_default().matches("renew").count();
+    let renewals = || {
+        fs::read_to_string(&log)
+            .unwrap_or_default()
+            .matches("renew")
+            .count()
+    };
     let before = renewals();
     // The lease is for 24 seconds and is renewed after 12.
     std::thread::sleep(Duration::from_secs(30));
-    ensure(renewals() >= before + 2, || format!("{} renewals", renewals() - before))?;
+    ensure(renewals() >= before + 2, || {
+        format!("{} renewals", renewals() - before)
+    })?;
     let status = status()?;
-    ensure(status.address == Some(format!("{STATION}/24")), || format!("{status:?}"))?;
+    ensure(status.address == Some(format!("{STATION}/24")), || {
+        format!("{status:?}")
+    })?;
     forget_all()
 }
 
@@ -366,18 +510,24 @@ fn roam(lab: &mut Lab) -> Result<()> {
         lab.points[0].start("lab-roam", lines)?;
         join("lab-roam", PASSWORD)?;
         lab.points[1].start("lab-roam", &format!("{lines}\nchannel=6"))?;
-        ensure(at(&status()?, &lab.points[0]), || "not at the first access point".into())?;
+        ensure(at(&status()?, &lab.points[0]), || {
+            "not at the first access point".into()
+        })?;
         lab.points[0].strength(-80)?;
         let second = &lab.points[1];
         let status = until("the stronger access point", 60, |status| at(status, second))?;
-        ensure(status.address == Some(format!("{STATION}/24")), || format!("{status:?}"))?;
+        ensure(status.address == Some(format!("{STATION}/24")), || {
+            format!("{status:?}")
+        })?;
         second.expect_station(akm)?;
         traffic(second)?;
         // Then that one goes out of reach, and the first is good again.
         lab.points[0].strength(-40)?;
         lab.points[1].vanish()?;
         let first = &lab.points[0];
-        until("the access point that is left", 60, |status| at(status, first))?;
+        until("the access point that is left", 60, |status| {
+            at(status, first)
+        })?;
         traffic(first)?;
         forget_all()?;
     }
@@ -404,7 +554,10 @@ fn switches(lab: &mut Lab) -> Result<()> {
     lab.join_one("lab-wpa2", WPA2, Some(AKM_PSK))?;
     cli(&["radio", "off"], "")?;
     let status = until("the switch", 5, |status| status.state == State::Blocked)?;
-    ensure(status.blocked.soft && !status.blocked.hard && status.address.is_none(), || format!("{status:?}"))?;
+    ensure(
+        status.blocked.soft && !status.blocked.hard && status.address.is_none(),
+        || format!("{status:?}"),
+    )?;
     expect_failure(cli(&["connect", "lab-wpa2"], ""), "switched off")?;
     expect_failure(cli(&["list"], ""), "switched off")?;
     cli(&["radio", "on"], "")?;
@@ -415,7 +568,10 @@ fn switches(lab: &mut Lab) -> Result<()> {
     cli(&["disconnect"], "")?;
     std::thread::sleep(Duration::from_secs(12));
     let status = self::status()?;
-    ensure(status.state == State::Disconnected && !status.autoconnect, || format!("{status:?}"))?;
+    ensure(
+        status.state == State::Disconnected && !status.autoconnect,
+        || format!("{status:?}"),
+    )?;
     cli(&["connect", "lab-wpa2"], "")?;
     traffic(&lab.points[0])?;
     forget_all()
@@ -454,7 +610,7 @@ fn priority(lab: &mut Lab) -> Result<()> {
 pub fn first_boot() -> Result<bool> {
     let mut lab = Lab::new()?;
     lab.start_daemon(&[])?;
-    let checks: [(&str, fn(&mut Lab) -> Result<()>); 21] = [
+    let checks: [(&str, Check); 21] = [
         ("scan", scan),
         ("open", open),
         ("wpa2", wpa2),
@@ -475,7 +631,9 @@ pub fn first_boot() -> Result<bool> {
         ("radio-and-disconnect", switches),
         ("driver-joins", driver_joins),
         ("priority", priority),
-        ("nothing-left-running", |lab| ensure(lab.daemon.is_none(), || "the daemon still runs".into())),
+        ("nothing-left-running", |lab| {
+            ensure(lab.daemon.is_none(), || "the daemon still runs".into())
+        }),
     ];
     for (name, check) in checks {
         // One that failed may have left networks, a dead daemon or one with other options.
@@ -496,7 +654,9 @@ fn after_the_restart(lab: &mut Lab) -> Result<()> {
     lab.points[1].start("home-wpa3", WPA3)?;
     lab.start_daemon(&[])?;
     let status = until("the WPA3 network", 30, |status| is_on(status, "home-wpa3"))?;
-    ensure(status.address == Some(format!("{STATION}/24")), || format!("{status:?}"))?;
+    ensure(status.address == Some(format!("{STATION}/24")), || {
+        format!("{status:?}")
+    })?;
     lab.points[1].expect_station(AKM_SAE)?;
     traffic(&lab.points[1])?;
     println!("{}", cli(&["status"], "")?);

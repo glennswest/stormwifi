@@ -24,7 +24,8 @@ impl Attributes {
     }
 
     pub fn bytes(mut self, kind: u16, data: &[u8]) -> Self {
-        self.0.extend_from_slice(&((data.len() + 4) as u16).to_ne_bytes());
+        self.0
+            .extend_from_slice(&((data.len() + 4) as u16).to_ne_bytes());
         self.0.extend_from_slice(&kind.to_ne_bytes());
         self.0.extend_from_slice(data);
         self.0.resize(self.0.len().next_multiple_of(4), 0);
@@ -76,7 +77,9 @@ pub fn attributes(mut bytes: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
 }
 
 pub fn get(bytes: &[u8], kind: u16) -> Option<&[u8]> {
-    attributes(bytes).find(|attribute| attribute.0 == kind).map(|attribute| attribute.1)
+    attributes(bytes)
+        .find(|attribute| attribute.0 == kind)
+        .map(|attribute| attribute.1)
 }
 
 pub fn get_u32(bytes: &[u8], kind: u16) -> Option<u32> {
@@ -104,8 +107,14 @@ fn messages(mut bytes: &[u8]) -> Vec<Message> {
     while let Some(header) = bytes.get(..HEADER) {
         let word = |at: usize| u32::from_ne_bytes(header[at..at + 4].try_into().expect("4 bytes"));
         let length = word(0) as usize;
-        let Some(payload) = bytes.get(HEADER..length) else { break };
-        list.push(Message { kind: u16::from_ne_bytes([header[4], header[5]]), sequence: word(8), payload: payload.to_vec() });
+        let Some(payload) = bytes.get(HEADER..length) else {
+            break;
+        };
+        list.push(Message {
+            kind: u16::from_ne_bytes([header[4], header[5]]),
+            sequence: word(8),
+            payload: payload.to_vec(),
+        });
         bytes = bytes.get(length.next_multiple_of(4)..).unwrap_or_default();
     }
     list
@@ -133,21 +142,47 @@ impl Socket {
     fn with(protocol: libc::c_int, flags: libc::c_int) -> io::Result<Self> {
         // SAFETY: plain system calls; the address is a whole sockaddr_nl.
         unsafe {
-            let fd = sys::owned(libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC | flags, protocol))?;
+            let fd = sys::owned(libc::socket(
+                libc::AF_NETLINK,
+                libc::SOCK_RAW | libc::SOCK_CLOEXEC | flags,
+                protocol,
+            ))?;
             let mut address: libc::sockaddr_nl = std::mem::zeroed();
             address.nl_family = libc::AF_NETLINK as libc::sa_family_t;
             let length = std::mem::size_of_val(&address) as libc::socklen_t;
-            sys::check(libc::bind(fd.as_raw_fd(), std::ptr::from_ref(&address).cast(), length))?;
-            let timeout = libc::timeval { tv_sec: 10, tv_usec: 0 };
+            sys::check(libc::bind(
+                fd.as_raw_fd(),
+                std::ptr::from_ref(&address).cast(),
+                length,
+            ))?;
+            let timeout = libc::timeval {
+                tv_sec: 10,
+                tv_usec: 0,
+            };
             let length = std::mem::size_of_val(&timeout) as libc::socklen_t;
-            sys::check(libc::setsockopt(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVTIMEO, std::ptr::from_ref(&timeout).cast(), length))?;
+            sys::check(libc::setsockopt(
+                fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVTIMEO,
+                std::ptr::from_ref(&timeout).cast(),
+                length,
+            ))?;
             Ok(Self { fd, sequence: 0 })
         }
     }
 
     fn option(&self, level: libc::c_int, name: libc::c_int, value: libc::c_int) -> io::Result<()> {
         // SAFETY: the option is a number, and so is what we point to.
-        sys::check(unsafe { libc::setsockopt(self.fd.as_raw_fd(), level, name, std::ptr::from_ref(&value).cast(), 4) }).map(|_| ())
+        sys::check(unsafe {
+            libc::setsockopt(
+                self.fd.as_raw_fd(),
+                level,
+                name,
+                std::ptr::from_ref(&value).cast(),
+                4,
+            )
+        })
+        .map(|_| ())
     }
 
     /// Have the events of a multicast group.
@@ -173,7 +208,14 @@ impl Socket {
         message.extend_from_slice(&[0; 4]);
         message.extend_from_slice(payload);
         // SAFETY: the pointer and the length are of `message`.
-        let sent = unsafe { libc::send(self.fd.as_raw_fd(), message.as_ptr().cast(), message.len(), 0) };
+        let sent = unsafe {
+            libc::send(
+                self.fd.as_raw_fd(),
+                message.as_ptr().cast(),
+                message.len(),
+                0,
+            )
+        };
         if sent < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -181,11 +223,23 @@ impl Socket {
         let mut buffer = vec![0; BUFFER];
         loop {
             // SAFETY: the pointer and the length are of `buffer`.
-            let count = unsafe { libc::recv(self.fd.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len(), 0) };
+            let count = unsafe {
+                libc::recv(
+                    self.fd.as_raw_fd(),
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len(),
+                    0,
+                )
+            };
             let Ok(count) = usize::try_from(count) else {
                 match io::Error::last_os_error() {
                     error if error.kind() == io::ErrorKind::Interrupted => continue,
-                    error if error.kind() == io::ErrorKind::WouldBlock => return Err(io::Error::new(io::ErrorKind::TimedOut, "the kernel did not answer")),
+                    error if error.kind() == io::ErrorKind::WouldBlock => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "the kernel did not answer",
+                        ))
+                    }
                     error => return Err(error),
                 }
             };
@@ -196,7 +250,11 @@ impl Socket {
                 match message.kind {
                     ERROR | DONE => {
                         let code = number(&message.payload).unwrap_or(0) as i32;
-                        return if code < 0 { Err(io::Error::from_raw_os_error(-code)) } else { Ok(answers) };
+                        return if code < 0 {
+                            Err(io::Error::from_raw_os_error(-code))
+                        } else {
+                            Ok(answers)
+                        };
                     }
                     _ => answers.push(message),
                 }
@@ -207,7 +265,8 @@ impl Socket {
     /// The events that are there now. An error `ENOBUFS` says that some were lost.
     pub fn receive(&self) -> io::Result<Vec<Message>> {
         let mut buffer = vec![0; BUFFER];
-        Ok(sys::read(&self.fd, &mut buffer)?.map_or_else(Vec::new, |count| messages(&buffer[..count])))
+        Ok(sys::read(&self.fd, &mut buffer)?
+            .map_or_else(Vec::new, |count| messages(&buffer[..count])))
     }
 }
 
@@ -226,17 +285,29 @@ impl Family {
     pub fn find(socket: &mut Socket, name: &str) -> io::Result<Self> {
         const CONTROLLER: u16 = 16;
         const GET_FAMILY: u8 = 3;
-        let request = generic(GET_FAMILY, &Attributes::new().bytes(2, format!("{name}\0").as_bytes()));
+        let request = generic(
+            GET_FAMILY,
+            &Attributes::new().bytes(2, format!("{name}\0").as_bytes()),
+        );
         let answers = socket.request(CONTROLLER, 0, &request)?;
-        let answer = answers.first().and_then(|message| message.payload.get(4..)).ok_or(io::ErrorKind::NotFound)?;
+        let answer = answers
+            .first()
+            .and_then(|message| message.payload.get(4..))
+            .ok_or(io::ErrorKind::NotFound)?;
         let groups = attributes(get(answer, 7).unwrap_or_default())
             .filter_map(|(_, group)| Some((text(get(group, 1)?), get_u32(group, 2)?)))
             .collect();
-        Ok(Self { number: get_u16(answer, 1).ok_or(io::ErrorKind::InvalidData)?, groups })
+        Ok(Self {
+            number: get_u16(answer, 1).ok_or(io::ErrorKind::InvalidData)?,
+            groups,
+        })
     }
 
     pub fn group(&self, name: &str) -> Option<u32> {
-        self.groups.iter().find(|group| group.0 == name).map(|group| group.1)
+        self.groups
+            .iter()
+            .find(|group| group.0 == name)
+            .map(|group| group.1)
     }
 }
 
@@ -251,7 +322,11 @@ mod tests {
 
     #[test]
     fn attributes_are_padded_and_read_back() {
-        let sent = Attributes::new().u8(1, 7).flag(2).nested(3, Attributes::new().u32(1, 9).u16(2, 5)).maybe(None::<u8>, |all, _| all.flag(9));
+        let sent = Attributes::new()
+            .u8(1, 7)
+            .flag(2)
+            .nested(3, Attributes::new().u32(1, 9).u16(2, 5))
+            .maybe(None::<u8>, |all, _| all.flag(9));
         assert_eq!(sent.as_slice().len(), 8 + 4 + 4 + 8 + 8);
         let bytes = sent.as_slice();
         assert_eq!(get(bytes, 1), Some(&[7][..]));
@@ -277,6 +352,8 @@ mod tests {
         let mut socket = Socket::open(libc::NETLINK_ROUTE).unwrap();
         let answers = socket.request(18, DUMP, &[0; 16]).unwrap();
         assert!(answers.iter().any(|message| message.kind == 16));
-        assert!(Family::find(&mut Socket::open(libc::NETLINK_GENERIC).unwrap(), "no-such").is_err());
+        assert!(
+            Family::find(&mut Socket::open(libc::NETLINK_GENERIC).unwrap(), "no-such").is_err()
+        );
     }
 }

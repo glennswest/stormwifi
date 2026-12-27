@@ -22,7 +22,8 @@ fn group(name: &str) -> Result<u32, String> {
     if let Ok(number) = name.parse() {
         return Ok(number);
     }
-    let groups = std::fs::read_to_string("/etc/group").map_err(|error| format!("/etc/group: {error}"))?;
+    let groups =
+        std::fs::read_to_string("/etc/group").map_err(|error| format!("/etc/group: {error}"))?;
     groups
         .lines()
         .map(|line| line.split(':').collect::<Vec<_>>())
@@ -37,20 +38,37 @@ fn settings(mut arguments: impl Iterator<Item = String>) -> Result<Option<Settin
         group: None,
         store: store::DIRECTORY.into(),
         interfaces: Vec::new(),
-        options: Options { roam_below: -70, driver_joins: false, dhcp: Some(Client::default()) },
+        options: Options {
+            roam_below: -70,
+            driver_joins: false,
+            dhcp: Some(Client::default()),
+        },
     };
     while let Some(option) = arguments.next() {
-        let mut value = || arguments.next().ok_or_else(|| format!("{option} wants a value"));
+        let mut value = || {
+            arguments
+                .next()
+                .ok_or_else(|| format!("{option} wants a value"))
+        };
         match option.as_str() {
             "--interface" => settings.interfaces.push(value()?),
             "--socket" => settings.socket = value()?.into(),
             "--socket-group" => settings.group = Some(group(&value()?)?),
             "--store" => settings.store = value()?.into(),
-            "--dhcp" => settings.options.dhcp = Some(Client { program: value()?.into(), ..Client::default() }),
+            "--dhcp" => {
+                settings.options.dhcp = Some(Client {
+                    program: value()?.into(),
+                    ..Client::default()
+                })
+            }
             "--no-dhcp" => settings.options.dhcp = None,
             "--roam-below" => {
                 let text = value()?;
-                settings.options.roam_below = text.parse().ok().filter(|signal| (-100..0).contains(signal)).ok_or_else(|| format!("{text} is no signal in dBm"))?;
+                settings.options.roam_below = text
+                    .parse()
+                    .ok()
+                    .filter(|signal| (-100..0).contains(signal))
+                    .ok_or_else(|| format!("{text} is no signal in dBm"))?;
             }
             "--driver-joins" => settings.options.driver_joins = true,
             "--version" => {
@@ -96,12 +114,36 @@ mod tests {
     #[test]
     fn options() {
         let plain = of("").unwrap().unwrap();
-        assert!(plain.options.dhcp.is_some() && plain.group.is_none() && plain.interfaces.is_empty());
+        assert!(
+            plain.options.dhcp.is_some() && plain.group.is_none() && plain.interfaces.is_empty()
+        );
         let all = of("--interface a --interface b --socket-group 7 --no-dhcp --roam-below -60 --driver-joins --store /s --socket /k").unwrap().unwrap();
-        assert_eq!((all.interfaces.len(), all.group, all.options.roam_below, all.options.driver_joins), (2, Some(7), -60, true));
+        assert_eq!(
+            (
+                all.interfaces.len(),
+                all.group,
+                all.options.roam_below,
+                all.options.driver_joins
+            ),
+            (2, Some(7), -60, true)
+        );
         assert!(all.options.dhcp.is_none());
-        assert_eq!(of("--dhcp /bin/d").unwrap().unwrap().options.dhcp.unwrap().program, std::path::Path::new("/bin/d"));
-        for bad in ["--interface", "--what", "--roam-below 5", "--socket-group no-such-group"] {
+        assert_eq!(
+            of("--dhcp /bin/d")
+                .unwrap()
+                .unwrap()
+                .options
+                .dhcp
+                .unwrap()
+                .program,
+            std::path::Path::new("/bin/d")
+        );
+        for bad in [
+            "--interface",
+            "--what",
+            "--roam-below 5",
+            "--socket-group no-such-group",
+        ] {
             assert!(of(bad).is_err(), "{bad}");
         }
         assert!(of("--version").unwrap().is_none());

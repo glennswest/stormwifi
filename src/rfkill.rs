@@ -43,7 +43,13 @@ fn apply(switches: &mut BTreeMap<u32, Blocked>, event: &[u8; EVENT]) {
     }
     match operation {
         ADD | CHANGE => {
-            switches.insert(index, Blocked { soft: soft != 0, hard: hard != 0 });
+            switches.insert(
+                index,
+                Blocked {
+                    soft: soft != 0,
+                    hard: hard != 0,
+                },
+            );
         }
         DELETE => {
             switches.remove(&index);
@@ -54,8 +60,15 @@ fn apply(switches: &mut BTreeMap<u32, Blocked>, event: &[u8; EVENT]) {
 
 impl Rfkill {
     pub fn open() -> io::Result<Self> {
-        let file = OpenOptions::new().read(true).write(true).custom_flags(libc::O_NONBLOCK).open("/dev/rfkill")?;
-        let mut this = Self { fd: file.into(), switches: BTreeMap::new() };
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open("/dev/rfkill")?;
+        let mut this = Self {
+            fd: file.into(),
+            switches: BTreeMap::new(),
+        };
         // The kernel first tells of each switch that is there.
         this.receive()?;
         Ok(this)
@@ -79,8 +92,12 @@ impl Rfkill {
 
     /// All Wi-Fi of the machine: off only if every switch is.
     pub fn blocked(&self) -> Blocked {
-        let all = |of: fn(&Blocked) -> bool| !self.switches.is_empty() && self.switches.values().all(of);
-        Blocked { soft: all(|switch| switch.soft), hard: all(|switch| switch.hard) }
+        let all =
+            |of: fn(&Blocked) -> bool| !self.switches.is_empty() && self.switches.values().all(of);
+        Blocked {
+            soft: all(|switch| switch.soft),
+            hard: all(|switch| switch.hard),
+        }
     }
 
     /// Switch all Wi-Fi off or on, that of cards to come too.
@@ -105,8 +122,26 @@ mod tests {
             switches.clone()
         };
         event(1, 2, ADD, 1, 1);
-        assert_eq!(event(3, WLAN, ADD, 1, 0), BTreeMap::from([(3, Blocked { soft: true, hard: false })]));
-        assert_eq!(event(3, WLAN, CHANGE, 0, 1), BTreeMap::from([(3, Blocked { soft: false, hard: true })]));
+        assert_eq!(
+            event(3, WLAN, ADD, 1, 0),
+            BTreeMap::from([(
+                3,
+                Blocked {
+                    soft: true,
+                    hard: false
+                }
+            )])
+        );
+        assert_eq!(
+            event(3, WLAN, CHANGE, 0, 1),
+            BTreeMap::from([(
+                3,
+                Blocked {
+                    soft: false,
+                    hard: true
+                }
+            )])
+        );
         assert!(event(3, WLAN, DELETE, 0, 0).is_empty());
     }
 }

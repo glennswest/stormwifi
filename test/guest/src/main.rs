@@ -25,7 +25,11 @@ impl<T, E: std::fmt::Display> Context<T> for std::result::Result<T, E> {
 }
 
 fn last_error<T>(result: libc::c_int, what: &str, value: T) -> Result<T> {
-    if result < 0 { Err(format!("{what}: {}", std::io::Error::last_os_error())) } else { Ok(value) }
+    if result < 0 {
+        Err(format!("{what}: {}", std::io::Error::last_os_error()))
+    } else {
+        Ok(value)
+    }
 }
 
 fn mount(source: &str, target: &str, kind: &str) -> Result<()> {
@@ -33,7 +37,15 @@ fn mount(source: &str, target: &str, kind: &str) -> Result<()> {
     let text = |text: &str| CString::new(text).expect("no zero in it");
     let (source, path, kind) = (text(source), text(target), text(kind));
     // SAFETY: the three names end with a zero, and there are no options.
-    let result = unsafe { libc::mount(source.as_ptr(), path.as_ptr(), kind.as_ptr(), 0, std::ptr::null()) };
+    let result = unsafe {
+        libc::mount(
+            source.as_ptr(),
+            path.as_ptr(),
+            kind.as_ptr(),
+            0,
+            std::ptr::null(),
+        )
+    };
     last_error(result, &format!("mount {target}"), ())
 }
 
@@ -41,7 +53,14 @@ fn load(module: &str, options: &str) -> Result<()> {
     let file = File::open(format!("/modules/{module}.ko")).at(module)?;
     let options = CString::new(options).expect("no zero in it");
     // SAFETY: an open file, and options that end with a zero.
-    let result = unsafe { libc::syscall(libc::SYS_finit_module, file.as_raw_fd(), options.as_ptr(), 0) };
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_finit_module,
+            file.as_raw_fd(),
+            options.as_ptr(),
+            0,
+        )
+    };
     last_error(result as libc::c_int, &format!("load {module}"), ())
 }
 
@@ -50,7 +69,9 @@ fn state_partition() -> Result<String> {
     let end = Instant::now() + Duration::from_secs(20);
     while Instant::now() < end {
         let list = fs::read_to_string("/proc/partitions").at("/proc/partitions")?;
-        let name = list.split_whitespace().find(|name| matches!(*name, "sda2" | "vda2" | "nvme0n1p2"));
+        let name = list
+            .split_whitespace()
+            .find(|name| matches!(*name, "sda2" | "vda2" | "nvme0n1p2"));
         if let Some(name) = name {
             return Ok(format!("/dev/{name}"));
         }
@@ -69,10 +90,20 @@ fn prepare() -> Result<u32> {
     mount("tmpfs", "/tmp", "tmpfs")?;
     fs::create_dir_all("/etc").at("/etc")?;
     mount(&state_partition()?, "/var/lib", "ext4")?;
-    for (module, options) in [("rfkill", ""), ("libarc4", ""), ("cfg80211", ""), ("mac80211", ""), ("mac80211_hwsim", "radios=4")] {
+    for (module, options) in [
+        ("rfkill", ""),
+        ("libarc4", ""),
+        ("cfg80211", ""),
+        ("mac80211", ""),
+        ("mac80211_hwsim", "radios=4"),
+    ] {
         load(module, options)?;
     }
-    let count = fs::read_to_string("/var/lib/boots").ok().and_then(|text| text.trim().parse().ok()).unwrap_or(0) + 1;
+    let count = fs::read_to_string("/var/lib/boots")
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or(0)
+        + 1;
     fs::write("/var/lib/boots", format!("{count}\n")).at("/var/lib/boots")?;
     Ok(count)
 }
@@ -111,7 +142,11 @@ fn main() {
     std::env::set_var("PATH", "/bin");
     let result = prepare().and_then(|boot| {
         println!("GUEST: boot {boot}");
-        let passed = if boot == 1 { checks::first_boot() } else { checks::second_boot() }?;
+        let passed = if boot == 1 {
+            checks::first_boot()
+        } else {
+            checks::second_boot()
+        }?;
         Ok((boot, passed))
     });
     match result {

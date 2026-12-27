@@ -16,11 +16,12 @@ use zeroize::Zeroizing;
 const GROUP: u16 = 19;
 /// The prime of the curve.
 const PRIME: [u8; 32] = [
-    0xff, 0xff, 0xff, 0xff, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-    0xff,
+    0xff, 0xff, 0xff, 0xff, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
 ];
 /// The order of the curve, less one.
-const ORDER_LESS_ONE: U256 = U256::from_be_hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632550");
+const ORDER_LESS_ONE: U256 =
+    U256::from_be_hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632550");
 /// Hunting goes on for this many rounds, found or not, so the time tells nothing.
 const ROUNDS: u8 = 40;
 
@@ -58,7 +59,11 @@ pub struct Sae {
 }
 
 fn ordered(one: &Mac, other: &Mac) -> [u8; 12] {
-    let (high, low) = if one > other { (one, other) } else { (other, one) };
+    let (high, low) = if one > other {
+        (one, other)
+    } else {
+        (other, one)
+    };
     let mut out = [0; 12];
     out[..6].copy_from_slice(high);
     out[6..].copy_from_slice(low);
@@ -74,7 +79,8 @@ fn hunt(password: &[u8], one: &Mac, other: &Mac) -> Option<ProjectivePoint> {
         let seed = Zeroizing::new(hmac_sha256(&addresses, &[password, &[counter]]));
         let value = kdf_sha256(&seed[..], "SAE Hunting and Pecking", &PRIME, 32);
         // No point for a value that is not below the prime, or is not on the curve.
-        let point = AffinePoint::decompress(FieldBytes::from_slice(&value), Choice::from(seed[31] & 1));
+        let point =
+            AffinePoint::decompress(FieldBytes::from_slice(&value), Choice::from(seed[31] & 1));
         let usable = point.is_some();
         let point = point.unwrap_or(AffinePoint::GENERATOR);
         element = AffinePoint::conditional_select(&element, &point, usable & !found);
@@ -89,7 +95,10 @@ fn password_token(ssid: &[u8], password: &[u8]) -> ProjectivePoint {
     let seed = Zeroizing::new(hmac_sha256(ssid, &[password]));
     let part = |label: &str| {
         let value = hkdf_expand(&seed[..], label.as_bytes(), 48);
-        <NistP256 as GroupDigest>::FieldElement::from_okm(p256::elliptic_curve::generic_array::GenericArray::from_slice(&value)).map_to_curve()
+        <NistP256 as GroupDigest>::FieldElement::from_okm(
+            p256::elliptic_curve::generic_array::GenericArray::from_slice(&value),
+        )
+        .map_to_curve()
     };
     part("SAE Hash to Element u1 P1") + part("SAE Hash to Element u2 P2")
 }
@@ -101,7 +110,8 @@ fn hash_to_element(ssid: &[u8], password: &[u8], one: &Mac, other: &Mac) -> Proj
     let (less, borrow) = value.sbb(&ORDER_LESS_ONE, p256::elliptic_curve::bigint::Limb::ZERO);
     let below = Choice::from((borrow.0 & 1) as u8);
     let value = U256::conditional_select(&less, &value, below).wrapping_add(&U256::ONE);
-    password_token(ssid, password) * scalar(&value.to_be_byte_array().into()).expect("below the order")
+    password_token(ssid, password)
+        * scalar(&value.to_be_byte_array().into()).expect("below the order")
 }
 
 fn scalar(bytes: &[u8; 32]) -> Option<Scalar> {
@@ -133,11 +143,31 @@ fn point(bytes: &[u8; 64]) -> Option<ProjectivePoint> {
 impl Sae {
     /// `hashed`: the access point's RSNXE says that it hashes to the element.
     pub fn new(hashed: bool, password: &str, ssid: &[u8], own: &Mac, peer: &Mac) -> Option<Self> {
-        Self::with(hashed, password, ssid, own, peer, random_scalar(), random_scalar())
+        Self::with(
+            hashed,
+            password,
+            ssid,
+            own,
+            peer,
+            random_scalar(),
+            random_scalar(),
+        )
     }
 
-    fn with(hashed: bool, password: &str, ssid: &[u8], own: &Mac, peer: &Mac, random: Scalar, mask: Scalar) -> Option<Self> {
-        let element = if hashed { hash_to_element(ssid, password.as_bytes(), own, peer) } else { hunt(password.as_bytes(), own, peer)? };
+    fn with(
+        hashed: bool,
+        password: &str,
+        ssid: &[u8],
+        own: &Mac,
+        peer: &Mac,
+        random: Scalar,
+        mask: Scalar,
+    ) -> Option<Self> {
+        let element = if hashed {
+            hash_to_element(ssid, password.as_bytes(), own, peer)
+        } else {
+            hunt(password.as_bytes(), own, peer)?
+        };
         Some(Self {
             hashed,
             random,
@@ -153,7 +183,11 @@ impl Sae {
 
     /// The commit message from its transaction sequence number on, as nl80211 takes it.
     pub fn commit(&self, token: Option<&[u8]>) -> Vec<u8> {
-        let status = if self.hashed { STATUS_HASH_TO_ELEMENT } else { STATUS_SUCCESS };
+        let status = if self.hashed {
+            STATUS_HASH_TO_ELEMENT
+        } else {
+            STATUS_SUCCESS
+        };
         let mut out = Vec::new();
         out.extend_from_slice(&1u16.to_le_bytes());
         out.extend_from_slice(&status.to_le_bytes());
@@ -175,7 +209,11 @@ impl Sae {
         let rest = body.get(2..).ok_or(SaeError::Malformed)?;
         let token = if self.hashed {
             match rest {
-                [255, length, TOKEN_CONTAINER, token @ ..] if usize::from(*length) == token.len() + 1 => token,
+                [255, length, TOKEN_CONTAINER, token @ ..]
+                    if usize::from(*length) == token.len() + 1 =>
+                {
+                    token
+                }
                 _ => return Err(SaeError::Malformed),
             }
         } else {
@@ -189,21 +227,32 @@ impl Sae {
 
     /// Take the other side's commit message, from after its status, and derive the keys.
     pub fn receive_commit(&mut self, status: u16, body: &[u8]) -> Result<(), SaeError> {
-        let expected = if self.hashed { STATUS_HASH_TO_ELEMENT } else { STATUS_SUCCESS };
+        let expected = if self.hashed {
+            STATUS_HASH_TO_ELEMENT
+        } else {
+            STATUS_SUCCESS
+        };
         if status != expected {
-            return Err(if status == STATUS_SUCCESS { SaeError::Malformed } else { SaeError::Refused(status) });
+            return Err(if status == STATUS_SUCCESS {
+                SaeError::Malformed
+            } else {
+                SaeError::Refused(status)
+            });
         }
         if body.len() < 98 || body[..2] != GROUP.to_le_bytes() {
             return Err(SaeError::Malformed);
         }
-        let peer_scalar = scalar(body[2..34].try_into().expect("32 bytes")).ok_or(SaeError::Malformed)?;
+        let peer_scalar =
+            scalar(body[2..34].try_into().expect("32 bytes")).ok_or(SaeError::Malformed)?;
         let peer_element: [u8; 64] = body[34..98].try_into().expect("64 bytes");
         // One's own message, sent back.
         let reflected = peer_scalar == self.own_scalar && peer_element == self.own_element;
         if peer_scalar == Scalar::ZERO || peer_scalar == Scalar::ONE || reflected {
             return Err(SaeError::Malformed);
         }
-        let shared = (self.element * peer_scalar + point(&peer_element).ok_or(SaeError::Malformed)?) * self.random;
+        let shared = (self.element * peer_scalar
+            + point(&peer_element).ok_or(SaeError::Malformed)?)
+            * self.random;
         if shared.is_identity().into() {
             return Err(SaeError::Malformed);
         }
@@ -217,8 +266,22 @@ impl Sae {
         Ok(())
     }
 
-    fn confirmation(&self, count: [u8; 2], first: (&Scalar, &[u8; 64]), second: (&Scalar, &[u8; 64])) -> [u8; 32] {
-        hmac_sha256(&self.kck, &[&count, &first.0.to_bytes(), first.1, &second.0.to_bytes(), second.1])
+    fn confirmation(
+        &self,
+        count: [u8; 2],
+        first: (&Scalar, &[u8; 64]),
+        second: (&Scalar, &[u8; 64]),
+    ) -> [u8; 32] {
+        hmac_sha256(
+            &self.kck,
+            &[
+                &count,
+                &first.0.to_bytes(),
+                first.1,
+                &second.0.to_bytes(),
+                second.1,
+            ],
+        )
     }
 
     /// The confirm message from its transaction sequence number on. Only after the commit.
@@ -227,12 +290,20 @@ impl Sae {
         let count = 1u16.to_le_bytes();
         let mut out = vec![2, 0, 0, 0];
         out.extend_from_slice(&count);
-        out.extend_from_slice(&self.confirmation(count, (&self.own_scalar, &self.own_element), (scalar, element)));
+        out.extend_from_slice(&self.confirmation(
+            count,
+            (&self.own_scalar, &self.own_element),
+            (scalar, element),
+        ));
         Some(out)
     }
 
     /// Check the other side's confirm message, from after its status; the PMK if it is right.
-    pub fn receive_confirm(&self, status: u16, body: &[u8]) -> Result<Zeroizing<Vec<u8>>, SaeError> {
+    pub fn receive_confirm(
+        &self,
+        status: u16,
+        body: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, SaeError> {
         if status != STATUS_SUCCESS {
             return Err(SaeError::Refused(status));
         }
@@ -240,7 +311,11 @@ impl Sae {
         if body.len() < 34 {
             return Err(SaeError::Malformed);
         }
-        let expected = self.confirmation([body[0], body[1]], (scalar, element), (&self.own_scalar, &self.own_element));
+        let expected = self.confirmation(
+            [body[0], body[1]],
+            (scalar, element),
+            (&self.own_scalar, &self.own_element),
+        );
         if !same(&expected, &body[2..34]) {
             return Err(SaeError::Confirm);
         }
@@ -265,7 +340,9 @@ mod tests {
 
     /// The number whose decimal digits are this one 40 times.
     fn digits(digit: u64) -> Scalar {
-        (0..40).fold(Scalar::ZERO, |sum, _| sum * Scalar::from(10u64) + Scalar::from(digit))
+        (0..40).fold(Scalar::ZERO, |sum, _| {
+            sum * Scalar::from(10u64) + Scalar::from(digit)
+        })
     }
 
     fn sides(hashed: bool, other: &str) -> (Sae, Sae) {
@@ -311,14 +388,23 @@ mod tests {
             ),
         ] {
             let (mut one, mut two) = sides(hashed, PASSWORD);
-            let status = if hashed { STATUS_HASH_TO_ELEMENT } else { STATUS_SUCCESS };
+            let status = if hashed {
+                STATUS_HASH_TO_ELEMENT
+            } else {
+                STATUS_SUCCESS
+            };
             assert!(one.confirm().is_none());
             one.receive_commit(status, &two.commit(None)[4..]).unwrap();
             two.receive_commit(status, &one.commit(None)[4..]).unwrap();
             let message = one.confirm().unwrap();
             assert_eq!(hex(&message), format!("020000000100{confirm}"));
             assert_eq!(hex(&two.receive_confirm(0, &message[4..]).unwrap()), pmk);
-            assert_eq!(hex(&one.receive_confirm(0, &two.confirm().unwrap()[4..]).unwrap()), pmk);
+            assert_eq!(
+                hex(&one
+                    .receive_confirm(0, &two.confirm().unwrap()[4..])
+                    .unwrap()),
+                pmk
+            );
             assert_eq!(hex(one.pmkid()), "00000000000000000000000000000020");
             assert_eq!(one.pmkid(), two.pmkid());
         }
@@ -327,10 +413,20 @@ mod tests {
     #[test]
     fn a_wrong_password_shows_in_the_confirm_message() {
         let (mut one, mut two) = sides(true, "other_password");
-        one.receive_commit(STATUS_HASH_TO_ELEMENT, &two.commit(None)[4..]).unwrap();
-        two.receive_commit(STATUS_HASH_TO_ELEMENT, &one.commit(None)[4..]).unwrap();
-        assert_eq!(one.receive_confirm(0, &two.confirm().unwrap()[4..]).unwrap_err(), SaeError::Confirm);
-        assert_eq!(one.receive_confirm(STATUS_CHALLENGE_FAILURE, &[]).unwrap_err(), SaeError::Refused(STATUS_CHALLENGE_FAILURE));
+        one.receive_commit(STATUS_HASH_TO_ELEMENT, &two.commit(None)[4..])
+            .unwrap();
+        two.receive_commit(STATUS_HASH_TO_ELEMENT, &one.commit(None)[4..])
+            .unwrap();
+        assert_eq!(
+            one.receive_confirm(0, &two.confirm().unwrap()[4..])
+                .unwrap_err(),
+            SaeError::Confirm
+        );
+        assert_eq!(
+            one.receive_confirm(STATUS_CHALLENGE_FAILURE, &[])
+                .unwrap_err(),
+            SaeError::Refused(STATUS_CHALLENGE_FAILURE)
+        );
     }
 
     #[test]
@@ -346,12 +442,26 @@ mod tests {
         too_big[2..34].fill(0xff);
         let mut other_group = good.clone();
         other_group[0] = 20;
-        for bad in [&own, &off_the_curve, &zero, &too_big, &other_group, &good[..97].to_vec(), &Vec::new()] {
+        for bad in [
+            &own,
+            &off_the_curve,
+            &zero,
+            &too_big,
+            &other_group,
+            &good[..97].to_vec(),
+            &Vec::new(),
+        ] {
             assert_eq!(one.receive_commit(0, bad), Err(SaeError::Malformed));
         }
         // An answer without hashing to a commit with it would be a downgrade.
-        assert_eq!(sides(true, PASSWORD).0.receive_commit(0, &good), Err(SaeError::Malformed));
-        assert_eq!(one.receive_commit(STATUS_UNSUPPORTED_GROUP, &[]), Err(SaeError::Refused(STATUS_UNSUPPORTED_GROUP)));
+        assert_eq!(
+            sides(true, PASSWORD).0.receive_commit(0, &good),
+            Err(SaeError::Malformed)
+        );
+        assert_eq!(
+            one.receive_commit(STATUS_UNSUPPORTED_GROUP, &[]),
+            Err(SaeError::Refused(STATUS_UNSUPPORTED_GROUP))
+        );
         assert_eq!(one.receive_commit(0, &good), Ok(()));
     }
 
@@ -377,9 +487,16 @@ mod tests {
     fn random_sides_agree() {
         let mut one = Sae::new(true, PASSWORD, SSID, &ONE, &TWO).unwrap();
         let mut two = Sae::new(true, PASSWORD, SSID, &TWO, &ONE).unwrap();
-        assert_ne!(one.commit(None), Sae::new(true, PASSWORD, SSID, &ONE, &TWO).unwrap().commit(None));
-        one.receive_commit(STATUS_HASH_TO_ELEMENT, &two.commit(None)[4..]).unwrap();
-        two.receive_commit(STATUS_HASH_TO_ELEMENT, &one.commit(None)[4..]).unwrap();
+        assert_ne!(
+            one.commit(None),
+            Sae::new(true, PASSWORD, SSID, &ONE, &TWO)
+                .unwrap()
+                .commit(None)
+        );
+        one.receive_commit(STATUS_HASH_TO_ELEMENT, &two.commit(None)[4..])
+            .unwrap();
+        two.receive_commit(STATUS_HASH_TO_ELEMENT, &one.commit(None)[4..])
+            .unwrap();
         assert!(two.receive_confirm(0, &one.confirm().unwrap()[4..]).is_ok());
         assert_eq!(unhex(&hex(one.pmkid())).unwrap(), two.pmkid());
     }

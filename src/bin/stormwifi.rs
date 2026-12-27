@@ -5,7 +5,10 @@ use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
-use stormwifi::api::{self, Answer, Change, Connect, ErrorCode, Event, Failure, KnownNetwork, Name, Networks, Request, State, Status};
+use stormwifi::api::{
+    self, Answer, Change, Connect, ErrorCode, Event, Failure, KnownNetwork, Name, Networks,
+    Request, State, Status,
+};
 use stormwifi::client::Client;
 
 const USAGE: &str = "usage: stormwifi [--interface NAME] [--socket PATH] [--json] COMMAND
@@ -56,10 +59,15 @@ fn usage(words: impl Into<String>) -> Problem {
 
 fn name(text: &str) -> Result<Name, Problem> {
     let name = match text.strip_prefix("hex:") {
-        Some(hex) => Name { ssid: String::new(), ssid_hex: hex.to_string() },
+        Some(hex) => Name {
+            ssid: String::new(),
+            ssid_hex: hex.to_string(),
+        },
         None => Name::text(text),
     };
-    name.bytes().map(|_| name).ok_or_else(|| usage(format!("{text} is no name of a network")))
+    name.bytes()
+        .map(|_| name)
+        .ok_or_else(|| usage(format!("{text} is no name of a network")))
 }
 
 /// A line from the standard input; on a terminal the letters do not show.
@@ -70,7 +78,9 @@ fn password(ask: bool) -> io::Result<String> {
     let mut mode: libc::termios = unsafe { std::mem::zeroed() };
     let set = |mode: &libc::termios| {
         // SAFETY: a mode from tcgetattr for the same terminal.
-        stormwifi::sys::check(unsafe { libc::tcsetattr(io::stdin().as_raw_fd(), libc::TCSAFLUSH, mode) })
+        stormwifi::sys::check(unsafe {
+            libc::tcsetattr(io::stdin().as_raw_fd(), libc::TCSAFLUSH, mode)
+        })
     };
     if hide {
         // SAFETY: the pointer is to a whole termios.
@@ -98,7 +108,11 @@ struct Command {
 
 /// A name for the terminal: no control characters of a stranger's network.
 fn shown(name: &Name) -> String {
-    if name.ssid.chars().any(|letter| letter.is_control() || letter == char::REPLACEMENT_CHARACTER) {
+    if name
+        .ssid
+        .chars()
+        .any(|letter| letter.is_control() || letter == char::REPLACEMENT_CHARACTER)
+    {
         format!("hex:{}", name.ssid_hex)
     } else {
         name.ssid.clone()
@@ -123,29 +137,75 @@ fn status_lines(status: &Status) -> String {
     let mut lines = vec![("state", state(status.state).to_string())];
     let mut add = |name, value: Option<String>| lines.extend(value.map(|value| (name, value)));
     if status.blocked.hard {
-        add("switch", Some("the machine's own switch has Wi-Fi off".into()));
+        add(
+            "switch",
+            Some("the machine's own switch has Wi-Fi off".into()),
+        );
     }
     add("interface", status.interface.clone());
     add("network", status.network.as_ref().map(shown));
-    add("security", status.security.map(|security| security.to_string()));
+    add(
+        "security",
+        status.security.map(|security| security.to_string()),
+    );
     add("access point", status.bssid.clone());
-    add("signal", status.signal_dbm.zip(status.quality).map(|(signal, quality)| format!("{quality}% ({signal} dBm)")));
-    add("channel", status.channel.zip(status.band.as_ref()).map(|(channel, band)| format!("{channel} ({band})")));
-    add("speed", status.rate_kbps.map(|rate| format!("{}.{} Mbit/s", rate / 1000, rate % 1000 / 100)));
+    add(
+        "signal",
+        status
+            .signal_dbm
+            .zip(status.quality)
+            .map(|(signal, quality)| format!("{quality}% ({signal} dBm)")),
+    );
+    add(
+        "channel",
+        status
+            .channel
+            .zip(status.band.as_ref())
+            .map(|(channel, band)| format!("{channel} ({band})")),
+    );
+    add(
+        "speed",
+        status
+            .rate_kbps
+            .map(|rate| format!("{}.{} Mbit/s", rate / 1000, rate % 1000 / 100)),
+    );
     add("address", status.address.clone());
     add("gateway", status.gateway.clone());
-    add("DNS", (!status.dns.is_empty()).then(|| status.dns.join(", ")));
-    add("IPv6", (!status.ipv6.is_empty()).then(|| status.ipv6.join(", ")));
-    add("autoconnect", (!status.autoconnect && status.interface.is_some()).then(|| "off until the next connect".into()));
-    add("last error", status.error.as_ref().map(|error| {
-        let network = error.network.as_ref().map(|name| format!("{}: ", shown(name))).unwrap_or_default();
-        format!("{network}{}", error.message)
-    }));
-    lines.iter().map(|(name, value)| format!("{name:<13} {value}\n")).collect()
+    add(
+        "DNS",
+        (!status.dns.is_empty()).then(|| status.dns.join(", ")),
+    );
+    add(
+        "IPv6",
+        (!status.ipv6.is_empty()).then(|| status.ipv6.join(", ")),
+    );
+    add(
+        "autoconnect",
+        (!status.autoconnect && status.interface.is_some())
+            .then(|| "off until the next connect".into()),
+    );
+    add(
+        "last error",
+        status.error.as_ref().map(|error| {
+            let network = error
+                .network
+                .as_ref()
+                .map(|name| format!("{}: ", shown(name)))
+                .unwrap_or_default();
+            format!("{network}{}", error.message)
+        }),
+    );
+    lines
+        .iter()
+        .map(|(name, value)| format!("{name:<13} {value}\n"))
+        .collect()
 }
 
 fn network_lines(networks: &Networks) -> String {
-    let mut text = format!("  {:<32} {:<14} {:>6} {:>7}  {}\n", "NETWORK", "SECURITY", "SIGNAL", "CHANNEL", "NOTES");
+    let mut text = format!(
+        "  {:<32} {:<14} {:>6} {:>7}  {}\n",
+        "NETWORK", "SECURITY", "SIGNAL", "CHANNEL", "NOTES"
+    );
     for network in &networks.networks {
         let mut notes = Vec::new();
         if network.known {
@@ -176,11 +236,19 @@ fn network_lines(networks: &Networks) -> String {
 }
 
 fn known_lines(known: &[KnownNetwork]) -> String {
-    let mut text = format!("  {:<32} {:<14} {:>8}  {}\n", "NETWORK", "SECURITY", "PRIORITY", "AUTOCONNECT");
+    let mut text = format!(
+        "  {:<32} {:<14} {:>8}  {}\n",
+        "NETWORK", "SECURITY", "PRIORITY", "AUTOCONNECT"
+    );
     for network in known {
         let mark = if network.connected { '*' } else { ' ' };
         let automatic = if network.autoconnect { "yes" } else { "no" };
-        text.push_str(&format!("{mark} {:<32} {:<14} {:>8}  {automatic}\n", shown(&network.name), network.security, network.priority));
+        text.push_str(&format!(
+            "{mark} {:<32} {:<14} {:>8}  {automatic}\n",
+            shown(&network.name),
+            network.security,
+            network.priority
+        ));
     }
     text
 }
@@ -191,7 +259,11 @@ impl Command {
     }
 
     fn show(&self, value: &impl serde::Serialize, lines: String) -> Result<(), Problem> {
-        let text = if self.json { serde_json::to_string(value).map_err(io::Error::from)? + "\n" } else { lines };
+        let text = if self.json {
+            serde_json::to_string(value).map_err(io::Error::from)? + "\n"
+        } else {
+            lines
+        };
         io::stdout().write_all(text.as_bytes())?;
         Ok(())
     }
@@ -217,10 +289,15 @@ impl Command {
     }
 
     fn event_until(&mut self, end: Instant) -> Result<Event, Problem> {
-        let left = end.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
+        let left = end
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1));
         self.client.wait_at_most(Some(left))?;
         let event = self.client.event().map_err(|error| match error.kind() {
-            io::ErrorKind::WouldBlock => io::Error::new(io::ErrorKind::TimedOut, "the daemon did not get there in time"),
+            io::ErrorKind::WouldBlock => io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the daemon did not get there in time",
+            ),
             _ => error,
         })?;
         self.client.wait_at_most(None)?;
@@ -235,7 +312,11 @@ impl Command {
                 return Ok(());
             }
             match self.joined() {
-                Err(Problem::Failure(failure)) if failure.code == ErrorCode::NeedsPassword && request.password.is_none() && io::stdin().is_terminal() => {
+                Err(Problem::Failure(failure))
+                    if failure.code == ErrorCode::NeedsPassword
+                        && request.password.is_none()
+                        && io::stdin().is_terminal() =>
+                {
                     request.password = Some(password(true)?);
                 }
                 Err(problem) => return Err(problem),
@@ -253,8 +334,13 @@ impl Command {
         loop {
             match (status.state, &status.error) {
                 (State::Connected, _) => return Ok(status),
-                (State::Disconnected | State::Blocked | State::NoCard | State::GettingAddress, Some(error)) => return Err(error.clone().into()),
-                (State::Blocked | State::NoCard, None) => return Err(Failure::new(ErrorCode::NoCard, state(status.state)).into()),
+                (
+                    State::Disconnected | State::Blocked | State::NoCard | State::GettingAddress,
+                    Some(error),
+                ) => return Err(error.clone().into()),
+                (State::Blocked | State::NoCard, None) => {
+                    return Err(Failure::new(ErrorCode::NoCard, state(status.state)).into())
+                }
                 _ => {}
             }
             loop {
@@ -269,7 +355,10 @@ impl Command {
     fn monitor(&mut self) -> Result<(), Problem> {
         self.ask(Request::Subscribe)?;
         let status = self.status()?;
-        self.show(&Event::Status(Box::new(status.clone())), status_lines(&status) + "\n")?;
+        self.show(
+            &Event::Status(Box::new(status.clone())),
+            status_lines(&status) + "\n",
+        )?;
         loop {
             let event = self.client.event()?;
             let lines = match &event {
@@ -283,11 +372,15 @@ impl Command {
 }
 
 fn unexpected(answer: &Answer) -> Problem {
-    Problem::Io(io::Error::new(io::ErrorKind::InvalidData, format!("an unexpected answer: {answer:?}")))
+    Problem::Io(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("an unexpected answer: {answer:?}"),
+    ))
 }
 
 fn number(text: Option<String>) -> Result<i32, Problem> {
-    text.and_then(|text| text.parse().ok()).ok_or_else(|| usage("--priority wants a number"))
+    text.and_then(|text| text.parse().ok())
+        .ok_or_else(|| usage("--priority wants a number"))
 }
 
 fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Problem> {
@@ -295,10 +388,23 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Problem> {
     let mut interface = None;
     let mut json = false;
     let action = loop {
-        let Some(argument) = arguments.next() else { return Err(usage("what to do?")) };
+        let Some(argument) = arguments.next() else {
+            return Err(usage("what to do?"));
+        };
         match argument.as_str() {
-            "--socket" => socket = arguments.next().ok_or_else(|| usage("--socket wants a path"))?.into(),
-            "--interface" => interface = Some(arguments.next().ok_or_else(|| usage("--interface wants a name"))?),
+            "--socket" => {
+                socket = arguments
+                    .next()
+                    .ok_or_else(|| usage("--socket wants a path"))?
+                    .into()
+            }
+            "--interface" => {
+                interface = Some(
+                    arguments
+                        .next()
+                        .ok_or_else(|| usage("--interface wants a name"))?,
+                )
+            }
             "--json" => json = true,
             "--version" => {
                 println!("stormwifi {}", env!("CARGO_PKG_VERSION"));
@@ -313,11 +419,21 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Problem> {
     };
     // Everything is read before the daemon is asked, so a mistake changes nothing.
     let mut open = || {
-        let client = Client::open(&socket, interface.take()).map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", socket.display())))?;
+        let client = Client::open(&socket, interface.take()).map_err(|error| {
+            io::Error::new(error.kind(), format!("{}: {error}", socket.display()))
+        })?;
         Ok::<_, Problem>(Command { client, json })
     };
     let needs_name = matches!(action.as_str(), "connect" | "forget" | "set");
-    let network = if needs_name { name(&arguments.next().ok_or_else(|| usage(format!("{action} wants the name of a network")))?)? } else { Name::default() };
+    let network = if needs_name {
+        name(
+            &arguments
+                .next()
+                .ok_or_else(|| usage(format!("{action} wants the name of a network")))?,
+        )?
+    } else {
+        Name::default()
+    };
     let mut end = |arguments: &mut dyn Iterator<Item = String>| match arguments.next() {
         Some(more) => Err(usage(format!("{more}: {action} does not take this"))),
         None => open(),
@@ -342,7 +458,9 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Problem> {
             }
         }
         "disconnect" => end(&mut arguments)?.ask(Request::Disconnect).map(|_| ()),
-        "forget" => end(&mut arguments)?.ask(Request::Forget(network)).map(|_| ()),
+        "forget" => end(&mut arguments)?
+            .ask(Request::Forget(network))
+            .map(|_| ()),
         "monitor" => end(&mut arguments)?.monitor(),
         "radio" => {
             let on = match arguments.next().as_deref() {
@@ -353,7 +471,10 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Problem> {
             end(&mut arguments)?.ask(Request::Radio { on }).map(|_| ())
         }
         "connect" => {
-            let mut request = Connect { name: network, ..Connect::default() };
+            let mut request = Connect {
+                name: network,
+                ..Connect::default()
+            };
             let mut wait = true;
             while let Some(option) = arguments.next() {
                 match option.as_str() {
@@ -368,7 +489,10 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Problem> {
             open()?.connect(request, wait)
         }
         "set" => {
-            let mut change = Change { name: network, ..Change::default() };
+            let mut change = Change {
+                name: network,
+                ..Change::default()
+            };
             while let Some(option) = arguments.next() {
                 match option.as_str() {
                     "--password-stdin" => change.password = Some(password(false)?),

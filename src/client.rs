@@ -16,7 +16,12 @@ pub struct Client {
 
 impl Client {
     pub fn open(socket: &Path, interface: Option<String>) -> io::Result<Self> {
-        Ok(Self { stream: BufReader::new(UnixStream::connect(socket)?), interface, last: 0, events: VecDeque::new() })
+        Ok(Self {
+            stream: BufReader::new(UnixStream::connect(socket)?),
+            interface,
+            last: 0,
+            events: VecDeque::new(),
+        })
     }
 
     /// The longest wait for a line. Without one it is for ever.
@@ -27,14 +32,21 @@ impl Client {
     fn line(&mut self) -> io::Result<Line> {
         let mut text = String::new();
         if self.stream.read_line(&mut text)? == 0 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the daemon ended"));
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "the daemon ended",
+            ));
         }
         Ok(serde_json::from_str(&text)?)
     }
 
     pub fn ask(&mut self, request: Request) -> io::Result<Result<Answer, Failure>> {
         self.last += 1;
-        let call = Call { id: self.last, interface: self.interface.clone(), request };
+        let call = Call {
+            id: self.last,
+            interface: self.interface.clone(),
+            request,
+        };
         let mut text = serde_json::to_vec(&call)?;
         text.push(b'\n');
         self.stream.get_mut().write_all(&text)?;

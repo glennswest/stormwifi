@@ -7,8 +7,8 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
-use stormwifi::nl80211::{Interface, Wifi};
 use stormwifi::netlink::Attributes;
+use stormwifi::nl80211::{Interface, Wifi};
 use stormwifi::sys;
 
 const SET_WIPHY_NETNS: u8 = 49;
@@ -27,7 +27,15 @@ pub struct AccessPoint {
 fn terminal() -> Result<(File, File)> {
     let (mut near, mut far) = (0, 0);
     // SAFETY: the two places are for the descriptors, and the other three may be left out.
-    let result = unsafe { libc::openpty(&mut near, &mut far, std::ptr::null_mut(), std::ptr::null(), std::ptr::null()) };
+    let result = unsafe {
+        libc::openpty(
+            &mut near,
+            &mut far,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
     sys::check(result).at("a terminal")?;
     // SAFETY: both are new and nobody else's.
     unsafe {
@@ -42,7 +50,11 @@ fn terminal() -> Result<(File, File)> {
 fn inside(command: &mut Command, process: u32) -> Result<&mut Command> {
     let namespace = File::open(format!("/proc/{process}/ns/net")).at("a network namespace")?;
     // SAFETY: setns is one system call, on a file that the closure keeps open.
-    Ok(unsafe { command.pre_exec(move || sys::check(libc::setns(namespace.as_raw_fd(), libc::CLONE_NEWNET)).map(|_| ())) })
+    Ok(unsafe {
+        command.pre_exec(move || {
+            sys::check(libc::setns(namespace.as_raw_fd(), libc::CLONE_NEWNET)).map(|_| ())
+        })
+    })
 }
 
 impl AccessPoint {
@@ -50,15 +62,28 @@ impl AccessPoint {
         let mut holder = Command::new("/proc/self/exe");
         holder.arg("hold");
         // SAFETY: unshare is one system call.
-        let holder = unsafe { holder.pre_exec(|| sys::check(libc::unshare(libc::CLONE_NEWNET)).map(|_| ())) }.spawn().at("a network namespace")?.id();
+        let holder = unsafe {
+            holder.pre_exec(|| sys::check(libc::unshare(libc::CLONE_NEWNET)).map(|_| ()))
+        }
+        .spawn()
+        .at("a network namespace")?
+        .id();
         // spawn returns after the exec, so the namespace is there.
-        let request = Attributes::new().u32(ATTRIBUTE_WIPHY, interface.wiphy).u32(ATTRIBUTE_PID, holder);
+        let request = Attributes::new()
+            .u32(ATTRIBUTE_WIPHY, interface.wiphy)
+            .u32(ATTRIBUTE_PID, holder);
         wifi.ask(SET_WIPHY_NETNS, 0, &request).at("move a radio")?;
         let name = interface.name.clone();
         let mut server = Command::new("/proc/self/exe");
         server.args(["serve", &name, &format!("/run/dhcp-{name}")]);
         inside(&mut server, holder)?.spawn().at("the servers")?;
-        let this = Self { bssid: stormwifi::mac_text(&interface.mac), interface: name, phy: interface.wiphy, holder, hostapd: None };
+        let this = Self {
+            bssid: stormwifi::mac_text(&interface.mac),
+            interface: name,
+            phy: interface.wiphy,
+            holder,
+            hostapd: None,
+        };
         this.strength(-40)?;
         Ok(this)
     }
@@ -80,13 +105,21 @@ impl AccessPoint {
         self.stop();
         let name = &self.interface;
         let path = format!("/run/{name}.conf");
-        let channel = if lines.contains("channel=") { "" } else { "channel=1\n" };
+        let channel = if lines.contains("channel=") {
+            ""
+        } else {
+            "channel=1\n"
+        };
         let text = format!("interface={name}\ndriver=nl80211\nctrl_interface=/run/hostapd\nssid={ssid}\nhw_mode=g\nieee80211n=1\nwmm_enabled=1\n{channel}{lines}\n");
         fs::write(&path, text).at(&path)?;
         let mut log = File::create(format!("/run/{name}.log")).at("a log")?;
         let (mut near, far) = terminal()?;
         let mut command = Command::new("/bin/hostapd");
-        command.arg(&path).stdin(Stdio::null()).stderr(far.try_clone().at("a terminal")?).stdout(far);
+        command
+            .arg(&path)
+            .stdin(Stdio::null())
+            .stderr(far.try_clone().at("a terminal")?)
+            .stdout(far);
         self.hostapd = Some(inside(&mut command, self.holder)?.spawn().at("hostapd")?);
         // The command has the far end, whose last close ends the copy.
         drop(command);
@@ -126,7 +159,11 @@ impl AccessPoint {
     }
 
     pub fn ask(&self, words: &[&str]) -> Result<String> {
-        let output = Command::new("/bin/hostapd_cli").args(["-p", "/run/hostapd", "-i", &self.interface]).args(words).output().at("hostapd_cli")?;
+        let output = Command::new("/bin/hostapd_cli")
+            .args(["-p", "/run/hostapd", "-i", &self.interface])
+            .args(words)
+            .output()
+            .at("hostapd_cli")?;
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
@@ -134,7 +171,12 @@ impl AccessPoint {
     /// `00-0f-ac-8`, and that its port is open.
     pub fn expect_station(&self, akm: &str) -> Result<()> {
         let stations = self.ask(&["all_sta"])?;
-        let right = stations.contains(&format!("AKMSuiteSelector={akm}")) && stations.contains("[AUTHORIZED]");
-        if right { Ok(()) } else { Err(format!("hostapd has no station with {akm}:\n{stations}")) }
+        let right = stations.contains(&format!("AKMSuiteSelector={akm}"))
+            && stations.contains("[AUTHORIZED]");
+        if right {
+            Ok(())
+        } else {
+            Err(format!("hostapd has no station with {akm}:\n{stations}"))
+        }
     }
 }

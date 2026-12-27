@@ -21,10 +21,16 @@ fn set_address(interface: &str) -> Result<()> {
     let index = sys::interface_index(interface).at(interface)?;
     let mut message = vec![libc::AF_INET as u8, 24, 0, 0];
     message.extend_from_slice(&index.to_ne_bytes());
-    let attributes = Attributes::new().bytes(1, &GATEWAY.octets()).bytes(2, &GATEWAY.octets()).bytes(4, &BROADCAST.octets());
+    let attributes = Attributes::new()
+        .bytes(1, &GATEWAY.octets())
+        .bytes(2, &GATEWAY.octets())
+        .bytes(4, &BROADCAST.octets());
     message.extend_from_slice(attributes.as_slice());
     // RTM_NEWADDR, NLM_F_CREATE | NLM_F_EXCL.
-    Socket::open(libc::NETLINK_ROUTE).and_then(|mut socket| socket.request(20, 0x600, &message)).at("the address").map(|_| ())
+    Socket::open(libc::NETLINK_ROUTE)
+        .and_then(|mut socket| socket.request(20, 0x600, &message))
+        .at("the address")
+        .map(|_| ())
 }
 
 fn bound(interface: &str, port: u16) -> Result<UdpSocket> {
@@ -32,7 +38,13 @@ fn bound(interface: &str, port: u16) -> Result<UdpSocket> {
     socket.set_broadcast(true).at("broadcast")?;
     // SAFETY: the pointer and the length are of the name.
     let result = unsafe {
-        libc::setsockopt(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_BINDTODEVICE, interface.as_ptr().cast(), interface.len() as libc::socklen_t)
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_BINDTODEVICE,
+            interface.as_ptr().cast(),
+            interface.len() as libc::socklen_t,
+        )
     };
     sys::check(result).at("SO_BINDTODEVICE")?;
     Ok(socket)
@@ -113,9 +125,17 @@ pub fn run(interface: &str, log: &str) -> Result<()> {
     let socket = bound(interface, 67)?;
     let mut buffer = [0; 1500];
     loop {
-        let Ok((count, _)) = socket.recv_from(&mut buffer) else { continue };
-        let Some((reply, name)) = answer(&buffer[..count]) else { continue };
-        let mut file = OpenOptions::new().create(true).append(true).open(log).at(log)?;
+        let Ok((count, _)) = socket.recv_from(&mut buffer) else {
+            continue;
+        };
+        let Some((reply, name)) = answer(&buffer[..count]) else {
+            continue;
+        };
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log)
+            .at(log)?;
         writeln!(file, "{name}").at(log)?;
         let _ = socket.send_to(&reply, (Ipv4Addr::BROADCAST, 68));
     }

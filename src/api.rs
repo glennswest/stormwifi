@@ -19,16 +19,26 @@ pub struct Name {
 
 impl Name {
     pub fn of(ssid: &[u8]) -> Self {
-        Self { ssid: String::from_utf8_lossy(ssid).into_owned(), ssid_hex: crate::hex(ssid) }
+        Self {
+            ssid: String::from_utf8_lossy(ssid).into_owned(),
+            ssid_hex: crate::hex(ssid),
+        }
     }
 
     pub fn text(ssid: &str) -> Self {
-        Self { ssid: ssid.to_string(), ssid_hex: String::new() }
+        Self {
+            ssid: ssid.to_string(),
+            ssid_hex: String::new(),
+        }
     }
 
     /// The bytes, if they are a name: 1 to 32 of them.
     pub fn bytes(&self) -> Option<Vec<u8>> {
-        let bytes = if self.ssid_hex.is_empty() { self.ssid.as_bytes().to_vec() } else { crate::unhex(&self.ssid_hex)? };
+        let bytes = if self.ssid_hex.is_empty() {
+            self.ssid.as_bytes().to_vec()
+        } else {
+            crate::unhex(&self.ssid_hex)?
+        };
         (1..=32).contains(&bytes.len()).then_some(bytes)
     }
 }
@@ -184,7 +194,11 @@ pub struct Failure {
 
 impl Failure {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self { code, message: message.into(), network: None }
+        Self {
+            code,
+            message: message.into(),
+            network: None,
+        }
     }
 }
 
@@ -276,13 +290,50 @@ mod tests {
     #[test]
     fn requests_as_they_are_written() {
         let call: Call = from_str(r#"{"id":1,"method":"status"}"#).unwrap();
-        assert_eq!(call, Call { id: 1, interface: None, request: Request::Status });
+        assert_eq!(
+            call,
+            Call {
+                id: 1,
+                interface: None,
+                request: Request::Status
+            }
+        );
         let call: Call = from_str(r#"{"id":2,"interface":"wlan1","method":"connect","ssid":"home","password":"insert_password"}"#).unwrap();
-        let connect = Connect { name: Name::text("home"), password: Some("insert_password".into()), ..Connect::default() };
-        assert_eq!(call, Call { id: 2, interface: Some("wlan1".into()), request: Request::Connect(connect) });
-        assert_eq!(from_str::<Call>(r#"{"id":3,"method":"radio","on":false}"#).unwrap().request, Request::Radio { on: false });
-        assert_eq!(from_str::<Call>(r#"{"id":4,"method":"forget","ssid_hex":"ff00"}"#).unwrap().request, Request::Forget(Name { ssid: String::new(), ssid_hex: "ff00".into() }));
-        for bad in ["", "{}", r#"{"id":1,"method":"fly"}"#, r#"{"id":1,"method":"radio"}"#, r#"{"method":"status"}"#] {
+        let connect = Connect {
+            name: Name::text("home"),
+            password: Some("insert_password".into()),
+            ..Connect::default()
+        };
+        assert_eq!(
+            call,
+            Call {
+                id: 2,
+                interface: Some("wlan1".into()),
+                request: Request::Connect(connect)
+            }
+        );
+        assert_eq!(
+            from_str::<Call>(r#"{"id":3,"method":"radio","on":false}"#)
+                .unwrap()
+                .request,
+            Request::Radio { on: false }
+        );
+        assert_eq!(
+            from_str::<Call>(r#"{"id":4,"method":"forget","ssid_hex":"ff00"}"#)
+                .unwrap()
+                .request,
+            Request::Forget(Name {
+                ssid: String::new(),
+                ssid_hex: "ff00".into()
+            })
+        );
+        for bad in [
+            "",
+            "{}",
+            r#"{"id":1,"method":"fly"}"#,
+            r#"{"id":1,"method":"radio"}"#,
+            r#"{"method":"status"}"#,
+        ] {
             assert!(from_str::<Call>(bad).is_err(), "{bad}");
         }
     }
@@ -291,16 +342,39 @@ mod tests {
     fn every_line_reads_back() {
         let failure = Failure::new(ErrorCode::WrongPassword, "no");
         for line in [
-            Line::Answer { id: 1, answer: Answer::Done },
-            Line::Answer { id: 1, answer: Answer::Status(Box::default()) },
-            Line::Answer { id: 1, answer: Answer::Known { known: Vec::new() } },
-            Line::Error { id: 2, error: failure },
+            Line::Answer {
+                id: 1,
+                answer: Answer::Done,
+            },
+            Line::Answer {
+                id: 1,
+                answer: Answer::Status(Box::default()),
+            },
+            Line::Answer {
+                id: 1,
+                answer: Answer::Known { known: Vec::new() },
+            },
+            Line::Error {
+                id: 2,
+                error: failure,
+            },
             Line::Event(Event::Networks(Networks::default())),
-            Line::Event(Event::Status(Box::new(Status { network: Some(Name::of(b"home")), security: Some(Security::Wpa2Wpa3), ..Status::default() }))),
+            Line::Event(Event::Status(Box::new(Status {
+                network: Some(Name::of(b"home")),
+                security: Some(Security::Wpa2Wpa3),
+                ..Status::default()
+            }))),
         ] {
             assert_eq!(from_str::<Line>(&to_string(&line).unwrap()).unwrap(), line);
         }
-        assert_eq!(to_string(&Line::Answer { id: 1, answer: Answer::Done }).unwrap(), r#"{"id":1,"answer":{"type":"done"}}"#);
+        assert_eq!(
+            to_string(&Line::Answer {
+                id: 1,
+                answer: Answer::Done
+            })
+            .unwrap(),
+            r#"{"id":1,"answer":{"type":"done"}}"#
+        );
     }
 
     #[test]
@@ -309,7 +383,14 @@ mod tests {
         assert_eq!(Name::of(&[0xff, 0]).bytes(), Some(vec![0xff, 0]));
         assert_eq!(Name::text("").bytes(), None);
         assert_eq!(Name::text(&"a".repeat(33)).bytes(), None);
-        assert_eq!(Name { ssid: "a".into(), ssid_hex: "xx".into() }.bytes(), None);
+        assert_eq!(
+            Name {
+                ssid: "a".into(),
+                ssid_hex: "xx".into()
+            }
+            .bytes(),
+            None
+        );
     }
 
     #[test]

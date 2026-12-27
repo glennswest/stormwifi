@@ -36,7 +36,10 @@ pub struct Known {
 impl std::fmt::Debug for Known {
     /// Without the password.
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        out.debug_struct("Known").field("name", &self.name).field("security", &self.security).finish_non_exhaustive()
+        out.debug_struct("Known")
+            .field("name", &self.name)
+            .field("security", &self.security)
+            .finish_non_exhaustive()
     }
 }
 
@@ -65,7 +68,10 @@ pub struct Store {
 impl Store {
     /// Read what is there. A file that cannot be read is told of and left alone.
     pub fn open(directory: &Path) -> io::Result<Self> {
-        DirBuilder::new().recursive(true).mode(0o700).create(directory)?;
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(directory)?;
         fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
         let mut known = Vec::new();
         for entry in fs::read_dir(directory)? {
@@ -78,7 +84,10 @@ impl Store {
                 Err(error) => eprintln!("stormwifid: {}: {error}", path.display()),
             }
         }
-        Ok(Self { directory: directory.to_path_buf(), known })
+        Ok(Self {
+            directory: directory.to_path_buf(),
+            known,
+        })
     }
 
     pub fn all(&self) -> &[Known] {
@@ -98,7 +107,12 @@ impl Store {
         let ssid = network.name.bytes().ok_or(io::ErrorKind::InvalidInput)?;
         let path = self.path(&ssid);
         let temporary = path.with_extension("new");
-        let mut file = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&temporary)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&temporary)?;
         // One from a power cut may be there with other permissions.
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
         serde_json::to_writer_pretty(&mut file, &network)?;
@@ -113,8 +127,15 @@ impl Store {
 
     /// The same, as the network joined last.
     pub fn joined(&mut self, mut network: Known) -> io::Result<()> {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs());
-        let last = self.known.iter().map(|known| known.last_used).max().unwrap_or(0);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |time| time.as_secs());
+        let last = self
+            .known
+            .iter()
+            .map(|known| known.last_used)
+            .max()
+            .unwrap_or(0);
         network.last_used = now.max(last + 1);
         self.put(network)
     }
@@ -134,7 +155,10 @@ impl Store {
 fn read(path: &Path) -> io::Result<Known> {
     let network: Known = serde_json::from_slice(&fs::read(path)?)?;
     if network.name.bytes().is_none() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "no name of a network"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "no name of a network",
+        ));
     }
     Ok(network)
 }
@@ -144,20 +168,36 @@ pub mod tests {
     use super::*;
 
     pub fn known(ssid: &str, security: Security, priority: i32, last_used: u64) -> Known {
-        let password = security.takes_password().then(|| "insert_password".to_string());
-        Known { name: Name::of(ssid.as_bytes()), security, password, hidden: false, autoconnect: true, priority, last_used }
+        let password = security
+            .takes_password()
+            .then(|| "insert_password".to_string());
+        Known {
+            name: Name::of(ssid.as_bytes()),
+            security,
+            password,
+            hidden: false,
+            autoconnect: true,
+            priority,
+            last_used,
+        }
     }
 
     #[test]
     fn networks_are_kept_for_root_alone() {
-        let directory = std::env::temp_dir().join(format!("stormwifi-store-{}", std::process::id()));
+        let directory =
+            std::env::temp_dir().join(format!("stormwifi-store-{}", std::process::id()));
         let _ = fs::remove_dir_all(&directory);
         let mut store = Store::open(&directory).unwrap();
         store.joined(known("home", Security::Wpa2, 0, 0)).unwrap();
-        store.joined(known("caf\u{e9}/../x", Security::Open, 5, 0)).unwrap();
+        store
+            .joined(known("caf\u{e9}/../x", Security::Open, 5, 0))
+            .unwrap();
         fs::write(directory.join("broken.json"), "{").unwrap();
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        assert_eq!((mode(&directory), mode(&store.path(b"home"))), (0o700, 0o600));
+        assert_eq!(
+            (mode(&directory), mode(&store.path(b"home"))),
+            (0o700, 0o600)
+        );
 
         let mut again = Store::open(&directory).unwrap();
         assert_eq!(again.all().len(), 2);

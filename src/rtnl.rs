@@ -25,7 +25,9 @@ pub struct Route {
 
 impl Route {
     pub fn open() -> io::Result<Self> {
-        Ok(Self { socket: Socket::open(libc::NETLINK_ROUTE)? })
+        Ok(Self {
+            socket: Socket::open(libc::NETLINK_ROUTE)?,
+        })
     }
 
     /// Set the interface up. The error is `ERFKILL` when a switch has it off.
@@ -45,14 +47,20 @@ impl Route {
         let answers = self.socket.request(GET_ADDRESS, DUMP, &request)?;
         Ok(answers
             .into_iter()
-            .filter(|message| message.kind == NEW_ADDRESS && message.payload.get(4..8) == Some(&index.to_ne_bytes()[..]))
+            .filter(|message| {
+                message.kind == NEW_ADDRESS
+                    && message.payload.get(4..8) == Some(&index.to_ne_bytes()[..])
+            })
             .map(|message| message.payload)
             .collect())
     }
 
     pub fn addresses(&mut self, index: u32) -> io::Result<Vec<Address>> {
         let messages = self.messages(index, libc::AF_UNSPEC)?;
-        Ok(messages.iter().filter_map(|message| address(message)).collect())
+        Ok(messages
+            .iter()
+            .filter_map(|message| address(message))
+            .collect())
     }
 
     /// Take away the IPv4 addresses, and with them the routes of the interface.
@@ -78,15 +86,22 @@ fn address(message: &[u8]) -> Option<Address> {
         16 => IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(data).ok()?)),
         _ => return None,
     };
-    Some(Address { address, prefix: message[1] })
+    Some(Address {
+        address,
+        prefix: message[1],
+    })
 }
 
 /// The gateway of the interface's default route, from the text of /proc/net/route.
 pub fn gateway(routes: &str, interface: &str) -> Option<Ipv4Addr> {
     routes.lines().skip(1).find_map(|line| {
         let fields: Vec<_> = line.split_whitespace().collect();
-        let [name, "00000000", gateway, ..] = fields[..] else { return None };
-        let gateway = u32::from_str_radix(gateway, 16).ok().filter(|gateway| *gateway != 0)?;
+        let [name, "00000000", gateway, ..] = fields[..] else {
+            return None;
+        };
+        let gateway = u32::from_str_radix(gateway, 16)
+            .ok()
+            .filter(|gateway| *gateway != 0)?;
         (name == interface).then(|| Ipv4Addr::from(gateway.to_ne_bytes()))
     })
 }
@@ -99,15 +114,29 @@ mod tests {
     #[test]
     fn the_gateway_of_the_interface() {
         let routes = "Iface\tDestination\tGateway \tFlags\neth0\t00000000\t0100000A\t0003\nwlan0\t004D0A0A\t00000000\t0001\nwlan0\t00000000\t01020304\t0003\n";
-        assert_eq!(gateway(routes, "wlan0"), Some(Ipv4Addr::from(0x0102_0304u32.to_ne_bytes())));
+        assert_eq!(
+            gateway(routes, "wlan0"),
+            Some(Ipv4Addr::from(0x0102_0304u32.to_ne_bytes()))
+        );
         assert_eq!(gateway(routes, "wlan1"), None);
     }
 
     #[test]
     fn an_address_from_its_message() {
         let mut message = vec![2, 24, 0, 0, 5, 0, 0, 0];
-        message.extend_from_slice(Attributes::new().bytes(IFA_ADDRESS, &[10, 0, 0, 1]).bytes(IFA_LOCAL, &[10, 0, 0, 2]).as_slice());
-        assert_eq!(address(&message), Some(Address { address: "10.0.0.2".parse().unwrap(), prefix: 24 }));
+        message.extend_from_slice(
+            Attributes::new()
+                .bytes(IFA_ADDRESS, &[10, 0, 0, 1])
+                .bytes(IFA_LOCAL, &[10, 0, 0, 2])
+                .as_slice(),
+        );
+        assert_eq!(
+            address(&message),
+            Some(Address {
+                address: "10.0.0.2".parse().unwrap(),
+                prefix: 24
+            })
+        );
         assert_eq!(address(&[2, 24]), None);
     }
 

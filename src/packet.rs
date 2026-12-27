@@ -28,8 +28,16 @@ impl PacketSocket {
         let address = address(index, None);
         // SAFETY: plain system calls; the address is a whole sockaddr_ll.
         unsafe {
-            let fd = sys::owned(libc::socket(libc::AF_PACKET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, protocol))?;
-            sys::check(libc::bind(fd.as_raw_fd(), std::ptr::from_ref(&address).cast(), std::mem::size_of_val(&address) as libc::socklen_t))?;
+            let fd = sys::owned(libc::socket(
+                libc::AF_PACKET,
+                libc::SOCK_DGRAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                protocol,
+            ))?;
+            sys::check(libc::bind(
+                fd.as_raw_fd(),
+                std::ptr::from_ref(&address).cast(),
+                std::mem::size_of_val(&address) as libc::socklen_t,
+            ))?;
             Ok(Self { fd, index })
         }
     }
@@ -45,11 +53,21 @@ impl PacketSocket {
         let mut length = std::mem::size_of_val(&from) as libc::socklen_t;
         // SAFETY: the pointers and lengths are of `buffer` and `from`.
         let count = unsafe {
-            libc::recvfrom(self.fd.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len(), 0, std::ptr::from_mut(&mut from).cast(), &mut length)
+            libc::recvfrom(
+                self.fd.as_raw_fd(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                0,
+                std::ptr::from_mut(&mut from).cast(),
+                &mut length,
+            )
         };
         let Ok(count) = usize::try_from(count) else {
             let error = io::Error::last_os_error();
-            let nothing = matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) || error.raw_os_error() == Some(libc::ENETDOWN);
+            let nothing = matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) || error.raw_os_error() == Some(libc::ENETDOWN);
             return if nothing { Ok(None) } else { Err(error) };
         };
         buffer.truncate(count);
@@ -70,6 +88,10 @@ impl PacketSocket {
                 std::mem::size_of_val(&to) as libc::socklen_t,
             )
         };
-        if sent < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+        if sent < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
     }
 }
