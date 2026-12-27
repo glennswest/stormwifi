@@ -24,16 +24,20 @@ WPA3 needs a driver that leaves authentication to the daemon, as those on mac802
 ## Use
 
 ```
-stormwifi list                 the networks in reach
+stormwifi list [--no-scan]     the networks in reach, after a new scan
 stormwifi connect NETWORK      join one; it asks for the password
+    --password-stdin  --hidden  --no-autoconnect  --priority N  --no-wait
 stormwifi status               the connection, its address and its signal
 stormwifi disconnect           leave, and stay off until the next connect
 stormwifi known                the stored networks
 stormwifi forget NETWORK       remove one
-stormwifi radio off            switch Wi-Fi off
+stormwifi set NETWORK          change one: --autoconnect yes|no, --priority N, --password-stdin
+stormwifi monitor              show the changes as they come
+stormwifi radio on|off         switch Wi-Fi on or off
 ```
 
-`stormwifi --help` has the rest. `--json` before the command gives the values as JSON.
+`stormwifi --help` has the rest. `--json` before the command gives the values as JSON; `--socket PATH` and `--interface NAME`
+also go before it. A NETWORK is its name, or `hex:` and its bytes in hexadecimal.
 
 ## Run
 
@@ -46,9 +50,18 @@ stays in the foreground. It says what happens on its standard output, never a pa
 - it runs `dhcp INTERFACE` for the address; `--dhcp` names another program with the same
   arguments, and `--no-dhcp` leaves addresses to something else.
 
+`--interface NAME` (repeatable) limits the daemon to some interfaces, `--store DIRECTORY`
+moves the stored networks, and `--driver-joins` leaves authentication to the driver (no WPA3).
+
 After a start it joins the stored network in reach with the highest priority, and of
 those with the same priority the one used last. Below -70 dBm (`--roam-below`) it looks
 for a stronger access point of the same network and moves there.
+
+## How it ships
+
+Not yet: there is no service unit or package. `cargo build --release` makes
+`stormwifid` and `stormwifi`, and the test guest (`deploy/test-guest.sh`) installs them by
+hand. Packaging for StormCOS Lite and stormdesk is #2. Not verified yet on a real card (#1).
 
 ## Build and test
 

@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### 2026-12-26
+- **docs:** README lists every command and daemon option and says how it ships (not yet packaged, #2); design notes the retry back-off and the open issues #9 and #10.
 - **feat:** `stormwifid`: scans and joins over nl80211: open, WPA2-Personal and WPA3-Personal
   (SAE, protected management frames), hidden networks, new keys while connected, and moving to
   a stronger access point (#1).

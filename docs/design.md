@@ -34,7 +34,7 @@ switches, signals and clients, and for the next deadline of an interface.
 
 A wrong password shows in WPA2 as an access point that repeats the first message of the
 handshake or ends it, and in WPA3 as a refused confirm. After it, the daemon does not try
-the network by itself for a while.
+the network by itself for a while (60 seconds, then longer, up to 30 minutes).
 
 If a connection ends, it scans and joins again. The address stays for 30 seconds, for a
 connection to the same network.
@@ -49,3 +49,5 @@ tests, as the access point.
 
 Filed as `gap` issues: WPA3 on drivers that do the authentication themselves, fast
 transition (802.11r), and Enhanced Open. Enterprise networks are to be an issue of their own.
+Also open: the WPA3 Transition Disable KDE is ignored (#10), and SAE's `crypto-bigint`
+(via `p256` 0.13) has RUSTSEC-2026-0387 (#9).
