@@ -102,18 +102,22 @@ fn agree(
 ) -> Result<Plan, (ErrorCode, &'static str)> {
     let password = profile.known.password.as_deref();
     let wpa3_only = profile.security == Some(Security::Wpa3);
-    let plan = ie::plan(bss.capability, &bss.elements, card, password, wpa3_only).map_err(
-        |error| match error {
-            PlanError::NoPassword => (ErrorCode::NeedsPassword, "the network needs a password"),
-            PlanError::Security => (ErrorCode::Security, "networks of this kind are not joined"),
-            PlanError::Card => (
-                ErrorCode::Card,
-                "the card cannot do what this network wants",
-            ),
-        },
-    )?;
+    let plan =
+        ie::plan(bss.capability, &bss.elements, card, password, wpa3_only).map_err(|error| {
+            match error {
+                PlanError::NoPassword => (ErrorCode::NeedsPassword, "the network needs a password"),
+                PlanError::Security => {
+                    (ErrorCode::Security, "networks of this kind are not joined")
+                }
+                PlanError::Card => (
+                    ErrorCode::Card,
+                    "the card cannot do what this network wants",
+                ),
+            }
+        })?;
     let with_psk = plan.akm.is_some() && plan.akm != Some(ie::AKM_SAE);
-    let usable = |password: &str| (8..=63).contains(&password.len()) || crypto::is_raw_psk(password);
+    let usable =
+        |password: &str| (8..=63).contains(&password.len()) || crypto::is_raw_psk(password);
     if with_psk && !password.is_some_and(usable) {
         return Err((
             ErrorCode::InvalidPassword,
@@ -391,12 +395,7 @@ impl Station {
 
     /// Start a scan, unless one is going on. Without `fresh` it is for another access
     /// point of the network in use.
-    pub fn scan(
-        &mut self,
-        fresh: bool,
-        system: &mut System,
-        now: Instant,
-    ) -> Result<(), Failure> {
+    pub fn scan(&mut self, fresh: bool, system: &mut System, now: Instant) -> Result<(), Failure> {
         if self.blocked {
             return Err(Failure::new(ErrorCode::Blocked, "Wi-Fi is switched off"));
         }

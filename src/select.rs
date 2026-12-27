@@ -59,10 +59,24 @@ const MOST_PARTS: usize = 4;
 pub fn scan_parts(slots: usize, names: &[Vec<u8>], from: usize) -> (Vec<Vec<Vec<u8>>>, usize) {
     let slots = slots.max(1);
     let places = slots * MOST_PARTS - 1;
-    let from = if names.len() > places { from % names.len() } else { 0 };
+    let from = if names.len() > places {
+        from % names.len()
+    } else {
+        0
+    };
     let mut all = vec![Vec::new()];
-    all.extend(names.iter().cycle().skip(from).take(places.min(names.len())).cloned());
-    (all.chunks(slots).map(<[_]>::to_vec).collect(), from + places)
+    all.extend(
+        names
+            .iter()
+            .cycle()
+            .skip(from)
+            .take(places.min(names.len()))
+            .cloned(),
+    );
+    (
+        all.chunks(slots).map(<[_]>::to_vec).collect(),
+        from + places,
+    )
 }
 
 /// The access point for a network that a person asked for: the strongest that can be
@@ -312,11 +326,20 @@ mod tests {
         assert_eq!(takes(&[], &[1, 2, 3]), Some(1));
         // Without a password both kinds fit, but a protected one does not become an open one.
         let any = |air: &[Bss]| {
-            requested(air, b"home", |_| true, |_| false, |bss| kind(bss) == Security::Open)
-                .map(|bss| bss.bssid[4])
+            requested(
+                air,
+                b"home",
+                |_| true,
+                |_| false,
+                |bss| kind(bss) == Security::Open,
+            )
+            .map(|bss| bss.bssid[4])
         };
         assert_eq!(any(&air), Some(4));
-        assert_eq!(any(&[air[0].clone(), bss(6, "home", Security::Open, -50)]), Some(1));
+        assert_eq!(
+            any(&[air[0].clone(), bss(6, "home", Security::Open, -50)]),
+            Some(1)
+        );
         assert_eq!(any(&air[4..]), None);
     }
 
