@@ -22,7 +22,9 @@ switches, signals and clients, and for the next deadline of an interface.
 
 ## Joining
 
-1. A scan finds the access points. The best one with a fitting kind of security is taken.
+1. A scan finds the access points. The strongest one with a fitting kind of security that
+   the card can join is taken; one that it cannot join is passed over, but never for an open
+   network of the same name.
    A stored network never goes down to a weaker kind.
 2. The daemon has the kernel authenticate, for WPA3 with the SAE messages it makes, and
    then associate. If the driver does both by itself, or `--driver-joins` is given, it has

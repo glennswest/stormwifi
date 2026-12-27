@@ -585,7 +585,40 @@ fn driver_joins(lab: &mut Lab) -> Result<()> {
     expect_failure(join("lab-wpa2", PASSWORD), "not in reach")?;
     lab.join_one("lab-open", "", None)?;
     forget_all()?;
+    // The driver cannot join WPA3 for us, so the stronger access point is passed over.
+    lab.points[0].start("lab-both", WPA3)?;
+    lab.points[1].start("lab-both", &format!("{WPA2}\nchannel=6"))?;
+    lab.points[1].strength(-60)?;
+    join("lab-both", PASSWORD)?;
+    ensure(at(&status()?, &lab.points[1]), || {
+        "not at the access point that can be joined".into()
+    })?;
+    traffic(&lab.points[1])?;
+    lab.start_daemon(&["--driver-joins"])?;
+    until("the access point that can be joined", 30, |status| {
+        at(status, &lab.points[1])
+    })?;
+    forget_all()?;
     lab.start_daemon(&[])
+}
+
+/// More hidden networks than the kernel asks for in one scan, each of which is found.
+fn many_hidden(lab: &mut Lab) -> Result<()> {
+    let names = ["hidden-1", "hidden-2", "hidden-3", "hidden-4", "hidden-5"];
+    let lines = format!("{WPA2}\nignore_broadcast_ssid=1");
+    for name in names {
+        lab.points[0].start(name, &lines)?;
+        cli(&["connect", name, "--hidden", "--password-stdin"], PASSWORD)?;
+        cli(&["disconnect"], "")?;
+    }
+    for name in names {
+        lab.points[0].start(name, &lines)?;
+        lab.start_daemon(&[])?;
+        until(name, 30, |status| is_on(status, name))?;
+        lab.stop_daemon()?;
+    }
+    lab.start_daemon(&[])?;
+    forget_all()
 }
 
 /// Two networks for the next boot, of which the WPA3 one comes first.
@@ -610,7 +643,7 @@ fn priority(lab: &mut Lab) -> Result<()> {
 pub fn first_boot() -> Result<bool> {
     let mut lab = Lab::new()?;
     lab.start_daemon(&[])?;
-    let checks: [(&str, Check); 21] = [
+    let checks: [(&str, Check); 22] = [
         ("scan", scan),
         ("open", open),
         ("wpa2", wpa2),
@@ -624,6 +657,7 @@ pub fn first_boot() -> Result<bool> {
         ("wpa2-wpa3-transition", transition),
         ("wrong-password", wrong_password),
         ("hidden", hidden),
+        ("many-hidden", many_hidden),
         ("rekey", rekey),
         ("lease-renewal", lease),
         ("roam", roam),

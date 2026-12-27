@@ -8,9 +8,10 @@ use crate::nl80211::{channel, command, Bss, Card, Event, Interface, Join, Wifi};
 use crate::packet::PacketSocket;
 use crate::rtnl::{self, Route};
 use crate::sae::{Sae, SaeError, STATUS_ANTI_CLOGGING, STATUS_CHALLENGE_FAILURE};
-use crate::select::{automatic, fits, kind, networks, roam, Penalties};
+use crate::select::{automatic, fits, kind, networks, requested, roam, scan_parts, Penalties};
 use crate::store::{Known, Store};
 use crate::{crypto, mac_text, Mac};
+use std::collections::VecDeque;
 use std::io;
 use std::net::IpAddr;
 use std::os::fd::RawFd;
@@ -93,6 +94,35 @@ impl Profile {
     }
 }
 
+/// How the network is joined, or why it is not.
+fn agree(
+    card: &ie::Abilities,
+    profile: &Profile,
+    bss: &Bss,
+) -> Result<Plan, (ErrorCode, &'static str)> {
+    let password = profile.known.password.as_deref();
+    let wpa3_only = profile.security == Some(Security::Wpa3);
+    let plan = ie::plan(bss.capability, &bss.elements, card, password, wpa3_only).map_err(
+        |error| match error {
+            PlanError::NoPassword => (ErrorCode::NeedsPassword, "the network needs a password"),
+            PlanError::Security => (ErrorCode::Security, "networks of this kind are not joined"),
+            PlanError::Card => (
+                ErrorCode::Card,
+                "the card cannot do what this network wants",
+            ),
+        },
+    )?;
+    let with_psk = plan.akm.is_some() && plan.akm != Some(ie::AKM_SAE);
+    let usable = |password: &str| (8..=63).contains(&password.len()) || crypto::is_raw_psk(password);
+    if with_psk && !password.is_some_and(usable) {
+        return Err((
+            ErrorCode::InvalidPassword,
+            "a WPA2 password has 8 to 63 characters",
+        ));
+    }
+    Ok(plan)
+}
+
 struct Link {
     profile: Profile,
     bss: Bss,
@@ -125,6 +155,11 @@ pub struct Station {
     results: Vec<Bss>,
     results_at: Option<Instant>,
     scanning: Option<Instant>,
+    /// The names of the kernel's scans that are still to come for this one.
+    parts: VecDeque<Vec<Vec<u8>>>,
+    scan_began: Instant,
+    /// Where the hidden networks begin that had no place in the last scan.
+    names_from: usize,
     next_scan: Option<Instant>,
     scan_wait: Duration,
     roam_wait: Duration,
@@ -196,6 +231,9 @@ impl Station {
             results: Vec::new(),
             results_at: None,
             scanning: None,
+            parts: VecDeque::new(),
+            scan_began: now,
+            names_from: 0,
             next_scan: Some(now),
             scan_wait: FIRST_SCAN,
             roam_wait: FIRST_ROAM_SCAN,
@@ -236,6 +274,14 @@ impl Station {
 
     fn steps(&self, system: &System) -> bool {
         self.card.takes_steps() && !system.options.driver_joins
+    }
+
+    fn abilities(&self, system: &System) -> ie::Abilities {
+        // SAE is a dialogue of ours, for which the driver has to take the steps.
+        ie::Abilities {
+            sae: self.card.abilities.sae && self.steps(system),
+            ..self.card.abilities.clone()
+        }
     }
 
     // --- What clients ask for ---------------------------------------------------------
@@ -297,6 +343,9 @@ impl Station {
             && self.results.iter().any(|bss| bss.ssid == ssid)
         {
             self.choose(system, now);
+        } else if self.scanning.is_some() {
+            // The scan that is going on may not ask for this name, so the next part does.
+            self.parts = [vec![ssid]].into();
         } else {
             self.scan(true, system, now)?;
         }
@@ -340,31 +389,49 @@ impl Station {
         }
     }
 
-    /// Start a scan, unless one is going on.
-    pub fn scan(&mut self, fresh: bool, system: &mut System, now: Instant) -> Result<(), Failure> {
+    /// Start a scan, unless one is going on. Without `fresh` it is for another access
+    /// point of the network in use.
+    pub fn scan(
+        &mut self,
+        fresh: bool,
+        system: &mut System,
+        now: Instant,
+    ) -> Result<(), Failure> {
         if self.blocked {
             return Err(Failure::new(ErrorCode::Blocked, "Wi-Fi is switched off"));
         }
         if self.scanning.is_some() {
             return Ok(());
         }
-        let mut names: Vec<Vec<u8>> = Vec::new();
-        names.extend(
-            self.wanted
-                .as_ref()
-                .map(|wanted| wanted.profile.known.ssid()),
-        );
-        names.extend(
-            system
-                .store
-                .all()
-                .iter()
-                .filter(|known| known.hidden)
-                .map(Known::ssid),
-        );
-        names.dedup();
-        // One place is for the scan without a name.
-        names.truncate(self.card.max_ssids.saturating_sub(1));
+        let names: Vec<Vec<u8>> = if let Some(wanted) = &self.wanted {
+            vec![wanted.profile.known.ssid()]
+        } else if let Some(link) = self.link.as_ref().filter(|_| !fresh) {
+            let hidden = link.profile.known.hidden;
+            hidden.then(|| link.bss.ssid.clone()).into_iter().collect()
+        } else {
+            let hidden = system.store.all().iter().filter(|known| known.hidden);
+            hidden.map(Known::ssid).collect()
+        };
+        let (parts, next) = scan_parts(self.card.max_ssids, &names, self.names_from);
+        if self.wanted.is_none() && names.len() > 1 {
+            self.names_from = next;
+        }
+        self.parts = parts.into();
+        self.scan_began = now;
+        self.next_part(fresh, system, now).map_err(|error| {
+            self.next_scan = Some(now + self.scan_wait);
+            Failure::new(
+                ErrorCode::System,
+                format!("the scan did not start: {error}"),
+            )
+        })
+    }
+
+    /// Have the kernel do the next part of the scan.
+    fn next_part(&mut self, fresh: bool, system: &mut System, now: Instant) -> io::Result<()> {
+        let Some(names) = self.parts.pop_front() else {
+            return Ok(());
+        };
         let mut result = system.wifi.scan(self.interface.index, &names, fresh);
         if result
             .as_ref()
@@ -374,21 +441,22 @@ impl Station {
             result = system.wifi.scan(self.interface.index, &names, fresh);
         }
         match result {
-            // Another program's scan is as good.
-            Err(error) if error.raw_os_error() != Some(libc::EBUSY) => {
-                self.next_scan = Some(now + self.scan_wait);
-                Err(Failure::new(
-                    ErrorCode::System,
-                    format!("the scan did not start: {error}"),
-                ))
+            Err(error) if error.raw_os_error() == Some(libc::EBUSY) => {
+                // Another program's scan is as good, but it does not ask for our names.
+                if names.iter().any(|name| !name.is_empty()) {
+                    self.parts.push_front(names);
+                }
             }
-            _ => {
-                self.scanning = Some(now + SCAN_TIME);
-                self.next_scan = None;
-                self.changes.status = true;
-                Ok(())
+            Err(error) => {
+                self.parts.clear();
+                return Err(error);
             }
+            Ok(()) => {}
         }
+        self.scanning = Some(now + SCAN_TIME);
+        self.next_scan = None;
+        self.changes.status = true;
+        Ok(())
     }
 
     /// The radio was switched.
@@ -403,6 +471,7 @@ impl Station {
             self.leave(system);
             self.wanted = None;
             self.scanning = None;
+            self.parts.clear();
             self.next_scan = None;
             self.results.clear();
             self.results_at = None;
@@ -540,18 +609,11 @@ impl Station {
         }
         if let Some(wanted) = &self.wanted {
             let ssid = wanted.profile.known.ssid();
-            let named: Vec<&Bss> = self.results.iter().filter(|bss| bss.ssid == ssid).collect();
-            let best = named
-                .iter()
-                .filter(|bss| wanted.profile.fits(kind(bss)))
-                // One that has just failed comes last.
-                .max_by_key(|bss| (!self.access_points.holds(&bss.bssid, now), bss.signal));
-            let (profile, seen) = (wanted.profile.clone(), named.first().map(|bss| kind(bss)));
+            let seen = self.results.iter().find(|bss| bss.ssid == ssid).map(kind);
+            let best = self.for_request(&wanted.profile, system, now).cloned();
+            let profile = wanted.profile.clone();
             match (best, seen) {
-                (Some(bss), _) => {
-                    let bss = (*bss).clone();
-                    self.start(profile, bss, None, system, now);
-                }
+                (Some(bss), _) => self.start(profile, bss, None, system, now),
                 (None, Some(security)) => {
                     let words = if security.supported() {
                         format!("the network is {security} here, which is not what was stored or asked for")
@@ -574,13 +636,34 @@ impl Station {
             let held = |known: &Known, bss: &Bss| {
                 self.refused.holds(&known.ssid(), now) || self.access_points.holds(&bss.bssid, now)
             };
-            if let Some((known, bss)) = automatic(system.store.all(), &self.results, held) {
+            let card = self.abilities(system);
+            let cannot =
+                |known: &Known, bss: &Bss| agree(&card, &Profile::stored(known), bss).is_err();
+            let (known, air) = (system.store.all(), &self.results);
+            let found = automatic(known, air, |known, bss| {
+                held(known, bss) || cannot(known, bss)
+            })
+            // With nothing else to join, joining one that cannot be tells why.
+            .or_else(|| automatic(known, air, held));
+            if let Some((known, bss)) = found {
                 let (profile, bss) = (Profile::stored(known), bss.clone());
                 self.start(profile, bss, None, system, now);
                 return;
             }
         }
         self.plan_scan(system, now);
+    }
+
+    /// The access point for what a person asked for.
+    fn for_request(&self, profile: &Profile, system: &System, now: Instant) -> Option<&Bss> {
+        let card = self.abilities(system);
+        requested(
+            &self.results,
+            &profile.known.ssid(),
+            |air| profile.fits(air),
+            |bss| self.access_points.holds(&bss.bssid, now),
+            |bss| agree(&card, profile, bss).is_ok(),
+        )
     }
 
     /// Without a connection, look for the stored networks now and then.
@@ -639,35 +722,10 @@ impl Station {
         now: Instant,
     ) {
         let ssid = bss.ssid.clone();
-        let password = profile.known.password.as_deref();
-        let wpa3_only = profile.security == Some(Security::Wpa3);
         let steps = self.steps(system);
-        // SAE is a dialogue of ours, for which the driver has to take the steps.
-        let abilities = ie::Abilities {
-            sae: self.card.abilities.sae && steps,
-            ..self.card.abilities.clone()
-        };
-        let plan = match ie::plan(
-            bss.capability,
-            &bss.elements,
-            &abilities,
-            password,
-            wpa3_only,
-        ) {
+        let plan = match agree(&self.abilities(system), &profile, &bss) {
             Ok(plan) => plan,
-            Err(error) => {
-                let (code, words) = match error {
-                    PlanError::NoPassword => {
-                        (ErrorCode::NeedsPassword, "the network needs a password")
-                    }
-                    PlanError::Security => {
-                        (ErrorCode::Security, "networks of this kind are not joined")
-                    }
-                    PlanError::Card => (
-                        ErrorCode::Card,
-                        "the card cannot do what this network wants",
-                    ),
-                };
+            Err((code, words)) => {
                 self.refused.add(
                     ssid.clone(),
                     Duration::from_secs(60),
@@ -677,24 +735,6 @@ impl Station {
                 return self.give_up(code, words.into(), &ssid);
             }
         };
-        let with_psk = plan.akm.is_some() && plan.akm != Some(ie::AKM_SAE);
-        if with_psk
-            && !password.is_some_and(|password| {
-                (8..=63).contains(&password.len()) || crypto::is_raw_psk(password)
-            })
-        {
-            self.refused.add(
-                ssid.clone(),
-                Duration::from_secs(60),
-                Duration::from_secs(1800),
-                now,
-            );
-            return self.give_up(
-                ErrorCode::InvalidPassword,
-                "a WPA2 password has 8 to 63 characters".into(),
-                &ssid,
-            );
-        }
         if plan.akm.is_none() {
             profile.known.password = None;
         }
@@ -969,16 +1009,39 @@ impl Station {
         self.fail(ErrorCode::LinkLost, words, system, now);
     }
 
+    /// Whether what a person asked for can be joined with the results so far.
+    fn request_is_here(&self, system: &System, now: Instant) -> bool {
+        let Some(wanted) = &self.wanted else {
+            return false;
+        };
+        let card = self.abilities(system);
+        self.for_request(&wanted.profile, system, now)
+            .is_some_and(|bss| {
+                !self.access_points.holds(&bss.bssid, now)
+                    && agree(&card, &wanted.profile, bss).is_ok()
+            })
+    }
+
     fn scanned(&mut self, system: &mut System, now: Instant) {
         match system.wifi.scan_results(self.interface.index) {
             Ok(mut results) => {
-                results.retain(|bss| u128::from(bss.age_ms) < SCAN_TIME.as_millis());
+                let oldest = SCAN_TIME.max(now.saturating_duration_since(self.scan_began));
+                results.retain(|bss| u128::from(bss.age_ms) < oldest.as_millis());
                 self.results = results;
                 self.results_at = Some(now);
             }
             Err(error) => self.log(&format!("no results of the scan: {error}")),
         }
         self.scanning = None;
+        if self.request_is_here(system, now) {
+            self.parts.clear();
+        }
+        if !self.parts.is_empty() {
+            match self.next_part(false, system, now) {
+                Ok(()) => return,
+                Err(error) => self.log(&format!("the scan did not go on: {error}")),
+            }
+        }
         self.changes.networks = true;
         self.changes.status = true;
         if self
@@ -1006,7 +1069,10 @@ impl Station {
         };
         let current = link.bss.bssid;
         let stored = link.profile.security.unwrap_or_else(|| kind(&link.bss));
-        let held = |bss: &Bss| self.access_points.holds(&bss.bssid, now);
+        let card = self.abilities(system);
+        let held = |bss: &Bss| {
+            self.access_points.holds(&bss.bssid, now) || agree(&card, &link.profile, bss).is_err()
+        };
         if let Some(bss) = roam(
             &self.results,
             &link.bss.ssid,
@@ -1388,6 +1454,7 @@ impl Station {
         }
         if due(self.scanning) {
             self.log("the scan did not end");
+            self.parts.clear();
             self.scanned(system, now);
         }
         if due(self.next_scan) {
@@ -1425,5 +1492,64 @@ impl Station {
             _ => (ErrorCode::Timeout, "the access point does not answer"),
         };
         self.fail(code, words.into(), system, now);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ie::tests::rsn_of;
+    use crate::ie::{AKM_PSK, AKM_SAE, CIPHER_BIP_CMAC_128, CIPHER_CCMP_128, CIPHER_GCMP_256};
+    use crate::store::tests::known;
+
+    fn bss(number: u8, signal: i32, cipher: u32, akm: u32, capabilities: u16) -> Bss {
+        Bss {
+            bssid: [2, 0, 0, 0, number, 0],
+            ssid: b"home".to_vec(),
+            frequency: 2412,
+            signal,
+            capability: 0,
+            elements: rsn_of(&[cipher], &[akm], capabilities),
+            hidden: false,
+            age_ms: 0,
+        }
+    }
+
+    #[test]
+    fn a_request_passes_over_what_the_card_cannot_do() {
+        const PROTECTED: u16 = 0xc0;
+        let card = ie::Abilities {
+            ciphers: vec![CIPHER_CCMP_128, CIPHER_BIP_CMAC_128],
+            sae: false,
+        };
+        let mut wanted = known("home", Security::Wpa2, 0, 0);
+        wanted.password = Some("insert_password".into()); // notsecret
+        let mut profile = Profile::stored(&wanted);
+        profile.security = None;
+        let air = [
+            // A cipher and WPA3, which the card has not.
+            bss(1, -30, CIPHER_GCMP_256, AKM_PSK, 0),
+            bss(2, -40, CIPHER_CCMP_128, AKM_SAE, PROTECTED),
+            bss(3, -60, CIPHER_CCMP_128, AKM_PSK, 0),
+        ];
+        let takes = |air: &[Bss], profile: &Profile| {
+            let joinable = |bss: &Bss| agree(&card, profile, bss).is_ok();
+            requested(air, b"home", |air| profile.fits(air), |_| false, joinable)
+                .map(|bss| (bss.bssid[4], agree(&card, profile, bss).err()))
+        };
+        assert_eq!(takes(&air, &profile), Some((3, None)));
+        let (number, error) = takes(&air[..2], &profile).unwrap();
+        assert_eq!((number, error.unwrap().0), (1, ErrorCode::Card));
+        // A password that no WPA2 network can have.
+        profile.known.password = Some("short".into()); // notsecret
+        assert_eq!(
+            takes(&air[2..], &profile).unwrap().1.unwrap().0,
+            ErrorCode::InvalidPassword
+        );
+        profile.known.password = None;
+        assert_eq!(
+            takes(&air, &profile).unwrap().1.unwrap().0,
+            ErrorCode::NeedsPassword
+        );
     }
 }

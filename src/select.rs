@@ -49,6 +49,46 @@ impl<K: Eq + Hash> Penalties<K> {
     }
 }
 
+/// The most scans of the kernel that make up one of ours.
+const MOST_PARTS: usize = 4;
+
+/// The names to ask for in each of the kernel's scans that make up one of ours. A card
+/// takes `slots` names in one. The empty name is for all networks that say theirs, and
+/// comes first. Names that find no place have theirs the next time, when `from` is the
+/// number that comes back.
+pub fn scan_parts(slots: usize, names: &[Vec<u8>], from: usize) -> (Vec<Vec<Vec<u8>>>, usize) {
+    let slots = slots.max(1);
+    let places = slots * MOST_PARTS - 1;
+    let from = if names.len() > places { from % names.len() } else { 0 };
+    let mut all = vec![Vec::new()];
+    all.extend(names.iter().cycle().skip(from).take(places.min(names.len())).cloned());
+    (all.chunks(slots).map(<[_]>::to_vec).collect(), from + places)
+}
+
+/// The access point for a network that a person asked for: the strongest that can be
+/// joined, and one that has just failed only without another. If none can be, the first
+/// that would have been taken, which has the reason.
+pub fn requested<'a>(
+    air: &'a [Bss],
+    ssid: &[u8],
+    fits: impl Fn(Security) -> bool,
+    held: impl Fn(&Bss) -> bool,
+    joinable: impl Fn(&Bss) -> bool,
+) -> Option<&'a Bss> {
+    let mut found: Vec<&Bss> = air
+        .iter()
+        .filter(|bss| bss.ssid == ssid && fits(kind(bss)))
+        .collect();
+    found.sort_by_key(|bss| std::cmp::Reverse((!held(bss), bss.signal)));
+    let first = *found.first()?;
+    // The step from a network with protection to an open one of that name is never ours.
+    let open = kind(first) == Security::Open;
+    found
+        .into_iter()
+        .find(|bss| joinable(bss) && (open || kind(bss) != Security::Open))
+        .or(Some(first))
+}
+
 /// The access point to join by itself: by priority, then last use, then signal.
 pub fn automatic<'a>(
     known: &'a [Known],
@@ -211,6 +251,73 @@ mod tests {
         stored[1].autoconnect = false;
         assert_eq!(best(&stored, &|_| false), Some(1));
         assert_eq!(best(&[], &|_| false), None);
+    }
+
+    #[test]
+    fn every_name_has_its_place_in_a_scan() {
+        let names: Vec<Vec<u8>> = (b'a'..=b'j').map(|letter| vec![letter]).collect();
+        let text = |slots, count, from| {
+            let (parts, next) = scan_parts(slots, &names[..count], from);
+            let parts: Vec<String> = parts
+                .iter()
+                .map(|part| {
+                    assert!(part.len() <= slots.max(1));
+                    let names = part.iter().map(|name| match name.as_slice() {
+                        [] => '*',
+                        name => char::from(name[0]),
+                    });
+                    names.collect()
+                })
+                .collect();
+            (parts.join(" "), next)
+        };
+        assert_eq!(text(4, 0, 0).0, "*");
+        assert_eq!(text(4, 3, 0).0, "*abc");
+        assert_eq!(text(4, 4, 0).0, "*abc d");
+        assert_eq!(text(1, 1, 0).0, "* a");
+        assert_eq!(text(0, 1, 0).0, "* a");
+        assert_eq!(text(1, 3, 7).0, "* a b c");
+        // Too many for one scan: the next ones go on.
+        let mut from = 0;
+        for expected in ["* a b c", "* d e f", "* g h i", "* j a b"] {
+            let (parts, next) = text(1, 10, from);
+            assert_eq!(parts, expected);
+            from = next;
+        }
+    }
+
+    #[test]
+    fn a_request_goes_on_to_one_that_can_be_joined() {
+        let air = [
+            bss(1, "home", Security::Wpa3, -40),
+            bss(2, "home", Security::Wpa2, -60),
+            bss(3, "home", Security::Wpa2, -70),
+            bss(4, "home", Security::Open, -20),
+            bss(5, "cafe", Security::Wpa2, -10),
+        ];
+        let takes = |held: &[u8], not: &[u8]| {
+            requested(
+                &air,
+                b"home",
+                |security| security != Security::Open,
+                |bss| held.contains(&bss.bssid[4]),
+                |bss| !not.contains(&bss.bssid[4]),
+            )
+            .map(|bss| bss.bssid[4])
+        };
+        assert_eq!(takes(&[], &[]), Some(1));
+        assert_eq!(takes(&[], &[1]), Some(2));
+        assert_eq!(takes(&[2], &[1]), Some(3));
+        assert_eq!(takes(&[2, 3], &[1]), Some(2));
+        assert_eq!(takes(&[], &[1, 2, 3]), Some(1));
+        // Without a password both kinds fit, but a protected one does not become an open one.
+        let any = |air: &[Bss]| {
+            requested(air, b"home", |_| true, |_| false, |bss| kind(bss) == Security::Open)
+                .map(|bss| bss.bssid[4])
+        };
+        assert_eq!(any(&air), Some(4));
+        assert_eq!(any(&[air[0].clone(), bss(6, "home", Security::Open, -50)]), Some(1));
+        assert_eq!(any(&air[4..]), None);
     }
 
     #[test]

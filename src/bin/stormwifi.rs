@@ -33,7 +33,8 @@ A NETWORK is its name, or hex: and its bytes in hexadecimal.";
 
 /// The longest that joining takes, with three tries, and an address.
 const JOIN_TIME: Duration = Duration::from_secs(90);
-const SCAN_TIME: Duration = Duration::from_secs(25);
+/// A scan has up to four parts if there are many hidden networks.
+const SCAN_TIME: Duration = Duration::from_secs(60);
 
 enum Problem {
     Usage(String),

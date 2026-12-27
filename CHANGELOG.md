@@ -3,6 +3,8 @@
 ## [Unreleased]
 
 ### 2026-12-26
+- **fix:** an access point that the card cannot join no longer hides another one of the same network, when a person asks for it, when it is joined by itself, and when changing to a stronger one (#13).
+- **fix:** hidden networks are asked for by name on cards that take one name in a scan, and when there are more of them than places: the scan then has more parts (#13).
 - **docs:** README lists every command and daemon option and says how it ships (not yet packaged, #2); design notes the retry back-off and the open issues #9 and #10.
 - **feat:** `stormwifid`: scans and joins over nl80211: open, WPA2-Personal and WPA3-Personal
   (SAE, protected management frames), hidden networks, new keys while connected, and moving to

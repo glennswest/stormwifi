@@ -317,11 +317,12 @@ impl Wifi {
         Ok(card)
     }
 
-    /// Start a scan. `ssids` are asked for by name, which hidden networks answer.
+    /// Start a scan. `ssids` are asked for by name, which hidden networks answer. The empty
+    /// one asks for all that say their name.
     pub fn scan(&mut self, interface: u32, ssids: &[Vec<u8>], fresh: bool) -> io::Result<()> {
-        let mut names = Attributes::new().bytes(1, &[]);
+        let mut names = Attributes::new();
         for (at, ssid) in ssids.iter().enumerate() {
-            names = names.bytes(at as u16 + 2, ssid);
+            names = names.bytes(at as u16 + 1, ssid);
         }
         let mut request = on(interface).nested(attribute::SCAN_SSIDS, names);
         if fresh {
