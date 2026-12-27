@@ -1,0 +1,1021 @@
+//! One Wi-Fi interface: its scans, its connection, and what it does by itself.
+
+use crate::api::{self, Connect, ErrorCode, Failure, Name, State, Status};
+use crate::eapol::{Action, KeyError, Supplicant};
+use crate::ie::{self, Plan, PlanError, Security};
+use crate::lease::{Client, Leasing, Outcome};
+use crate::nl80211::{channel, command, Bss, Card, Event, Interface, Join, Wifi};
+use crate::packet::PacketSocket;
+use crate::rtnl::{self, Route};
+use crate::sae::{Sae, SaeError, STATUS_ANTI_CLOGGING, STATUS_CHALLENGE_FAILURE};
+use crate::select::{automatic, fits, kind, networks, roam, Penalties};
+use crate::store::{Known, Store};
+use crate::{crypto, mac_text, Mac};
+use std::io;
+use std::net::IpAddr;
+use std::os::fd::RawFd;
+use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
+
+const SCAN_TIME: Duration = Duration::from_secs(20);
+const STEP_TIME: Duration = Duration::from_secs(5);
+const HANDSHAKE_TIME: Duration = Duration::from_secs(12);
+/// Results of a scan are good for joining this long. The kernel forgets after 30 seconds.
+const FRESH: Duration = Duration::from_secs(10);
+const FIRST_SCAN: Duration = Duration::from_secs(5);
+const LAST_SCAN: Duration = Duration::from_secs(60);
+const FIRST_ROAM_SCAN: Duration = Duration::from_secs(10);
+const LAST_ROAM_SCAN: Duration = Duration::from_secs(120);
+/// How long an address stays without a connection, for one to the same network.
+const KEEP_ADDRESS: Duration = Duration::from_secs(30);
+const TRIES: u8 = 3;
+
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// Look for a stronger access point below this signal, in dBm.
+    pub roam_below: i32,
+    /// Leave authentication and association to the driver, even if it takes the steps.
+    pub driver_joins: bool,
+    /// None: something else gives the addresses.
+    pub dhcp: Option<Client>,
+}
+
+/// What all interfaces share.
+pub struct System {
+    pub wifi: Wifi,
+    pub route: Route,
+    pub store: Store,
+    pub options: Options,
+}
+
+/// What the clients have to be told.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Changes {
+    pub status: bool,
+    pub networks: bool,
+    pub known: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// Open System authentication, or the commit messages of SAE.
+    Authenticate,
+    Confirm,
+    Associate,
+    /// Both by the driver.
+    Join,
+    Handshake,
+    Up,
+}
+
+/// A network as it is wanted: a stored one, or one that will be if joining works.
+#[derive(Clone)]
+struct Profile {
+    known: Known,
+    /// None until the network is seen for the first time.
+    security: Option<Security>,
+}
+
+impl Profile {
+    fn stored(known: &Known) -> Self {
+        Self { known: known.clone(), security: Some(known.security) }
+    }
+
+    fn fits(&self, air: Security) -> bool {
+        match self.security {
+            Some(stored) => fits(stored, air),
+            // With a password in hand, one without protection is not the network.
+            None => self.known.password.is_none() || air != Security::Open,
+        }
+    }
+}
+
+struct Link {
+    profile: Profile,
+    bss: Bss,
+    plan: Plan,
+    phase: Phase,
+    previous: Option<Mac>,
+    sae: Option<Sae>,
+    tokens: u8,
+    supplicant: Option<Supplicant>,
+    /// Key frames that were here before the kernel told of the association.
+    early: Vec<Vec<u8>>,
+    deadline: Option<Instant>,
+}
+
+/// What a person asked for, until it is there or has failed.
+struct Wanted {
+    profile: Profile,
+    tries: u8,
+}
+
+pub struct Station {
+    pub interface: Interface,
+    card: Card,
+    socket: PacketSocket,
+    link: Option<Link>,
+    wanted: Option<Wanted>,
+    /// A person left the network, so none is joined without being asked.
+    paused: bool,
+    blocked: bool,
+    results: Vec<Bss>,
+    results_at: Option<Instant>,
+    scanning: Option<Instant>,
+    next_scan: Option<Instant>,
+    scan_wait: Duration,
+    roam_wait: Duration,
+    leasing: Option<Leasing>,
+    /// The network whose address is still there, and until when.
+    kept: Option<(Vec<u8>, Instant)>,
+    /// The network of the last connection, whose address may be used again.
+    addressed: Option<Vec<u8>>,
+    access_points: Penalties<Mac>,
+    refused: Penalties<Vec<u8>>,
+    error: Option<Failure>,
+    pub changes: Changes,
+}
+
+fn status_text(status: u16) -> String {
+    let words = match status {
+        1 => "unspecified failure",
+        12 => "outside of the standard",
+        13 => "authentication algorithm not taken",
+        15 => "challenge failure",
+        17 => "too many stations",
+        30 => "try again later",
+        31 => "management frame policy",
+        40 | 41 | 42 | 43 | 45 | 46 => "elements or ciphers not taken",
+        53 => "invalid PMKID",
+        77 => "group not taken",
+        _ => return format!("status {status}"),
+    };
+    format!("{words}, status {status}")
+}
+
+fn reason_text(reason: u16) -> String {
+    let words = match reason {
+        2 => "the authentication is no longer valid",
+        3 | 8 => "the access point is leaving",
+        4 => "no activity",
+        5 => "too many stations",
+        6 | 7 => "the access point does not know us",
+        15 => "the 4-way handshake timed out",
+        16 => "the group key handshake timed out",
+        34 => "too much loss",
+        _ => return format!("reason {reason}"),
+    };
+    format!("{words}, reason {reason}")
+}
+
+impl Station {
+    pub fn new(interface: Interface, system: &mut System, blocked: bool, now: Instant) -> io::Result<Self> {
+        let card = system.wifi.card(interface.wiphy)?;
+        let socket = PacketSocket::open(interface.index)?;
+        let leasing = system.options.dhcp.clone().map(|client| Leasing::new(client, &interface.name));
+        let mut this = Self {
+            interface,
+            card,
+            socket,
+            link: None,
+            wanted: None,
+            paused: false,
+            blocked,
+            results: Vec::new(),
+            results_at: None,
+            scanning: None,
+            next_scan: Some(now),
+            scan_wait: FIRST_SCAN,
+            roam_wait: FIRST_ROAM_SCAN,
+            leasing,
+            kept: None,
+            addressed: None,
+            access_points: Penalties::default(),
+            refused: Penalties::default(),
+            error: None,
+            changes: Changes { status: true, networks: false, known: false },
+        };
+        this.bring_up(system);
+        Ok(this)
+    }
+
+    pub fn raw(&self) -> RawFd {
+        self.socket.raw()
+    }
+
+    fn log(&self, words: &str) {
+        println!("stormwifid: {}: {words}", self.interface.name);
+    }
+
+    fn bring_up(&mut self, system: &mut System) {
+        if self.blocked {
+            return;
+        }
+        match system.route.up(self.interface.index) {
+            Err(error) if error.raw_os_error() == Some(libc::ERFKILL) => self.blocked = true,
+            Err(error) => self.log(&format!("cannot be set up: {error}")),
+            Ok(()) => {}
+        }
+    }
+
+    fn steps(&self, system: &System) -> bool {
+        self.card.takes_steps() && !system.options.driver_joins
+    }
+
+    // --- What clients ask for ---------------------------------------------------------
+
+    pub fn connect(&mut self, request: &Connect, system: &mut System, now: Instant) -> Result<(), Failure> {
+        let ssid = request.name.bytes().ok_or_else(|| Failure::new(ErrorCode::BadRequest, "the name of a network has 1 to 32 bytes"))?;
+        if self.blocked {
+            return Err(Failure::new(ErrorCode::Blocked, "Wi-Fi is switched off"));
+        }
+        let mut profile = system.store.get(&ssid).map_or_else(
+            || Profile {
+                known: Known {
+                    name: Name::of(&ssid),
+                    security: Security::Open,
+                    password: None,
+                    hidden: false,
+                    autoconnect: true,
+                    priority: 0,
+                    last_used: 0,
+                },
+                security: None,
+            },
+            Profile::stored,
+        );
+        if let Some(password) = &request.password {
+            if password.is_empty() || password.len() > 128 {
+                return Err(Failure::new(ErrorCode::InvalidPassword, "the password has no usable length"));
+            }
+            profile.known.password = Some(password.clone());
+            if profile.security == Some(Security::Open) {
+                profile.security = None;
+            }
+        }
+        profile.known.hidden |= request.hidden;
+        profile.known.autoconnect = request.autoconnect.unwrap_or(profile.known.autoconnect);
+        profile.known.priority = request.priority.unwrap_or(profile.known.priority);
+        self.leave(system);
+        self.paused = false;
+        self.error = None;
+        self.refused.remove(&ssid);
+        self.access_points.clear();
+        self.wanted = Some(Wanted { profile, tries: 0 });
+        self.changes.status = true;
+        if self.results_at.is_some_and(|at| at + FRESH > now) && self.scanning.is_none() && self.results.iter().any(|bss| bss.ssid == ssid) {
+            self.choose(system, now);
+        } else {
+            self.scan(true, system, now)?;
+        }
+        Ok(())
+    }
+
+    pub fn disconnect(&mut self, system: &mut System) {
+        self.leave(system);
+        self.paused = true;
+        self.wanted = None;
+        self.error = None;
+    }
+
+    /// The network is no longer stored.
+    pub fn forgotten(&mut self, ssid: &[u8], system: &mut System, now: Instant) {
+        self.changes.known = true;
+        self.changes.networks = true;
+        if self.wanted.as_ref().is_some_and(|wanted| wanted.profile.known.ssid() == ssid) {
+            self.wanted = None;
+        }
+        if self.link.as_ref().is_some_and(|link| link.bss.ssid == ssid) {
+            self.leave(system);
+            self.next_scan = Some(now);
+        }
+    }
+
+    /// What is stored for the network changed.
+    pub fn changed(&mut self, known: &Known, now: Instant) {
+        self.changes.known = true;
+        let ssid = known.ssid();
+        self.refused.remove(&ssid);
+        if let Some(link) = self.link.as_mut().filter(|link| link.bss.ssid == ssid) {
+            link.profile = Profile::stored(known);
+        } else {
+            self.next_scan = Some(now);
+            self.scan_wait = FIRST_SCAN;
+        }
+    }
+
+    /// Start a scan, unless one is going on.
+    pub fn scan(&mut self, fresh: bool, system: &mut System, now: Instant) -> Result<(), Failure> {
+        if self.blocked {
+            return Err(Failure::new(ErrorCode::Blocked, "Wi-Fi is switched off"));
+        }
+        if self.scanning.is_some() {
+            return Ok(());
+        }
+        let mut names: Vec<Vec<u8>> = Vec::new();
+        names.extend(self.wanted.as_ref().map(|wanted| wanted.profile.known.ssid()));
+        names.extend(system.store.all().iter().filter(|known| known.hidden).map(Known::ssid));
+        names.dedup();
+        // One place is for the scan without a name.
+        names.truncate(self.card.max_ssids.saturating_sub(1));
+        let mut result = system.wifi.scan(self.interface.index, &names, fresh);
+        if result.as_ref().is_err_and(|error| error.raw_os_error() == Some(libc::ENETDOWN)) {
+            self.bring_up(system);
+            result = system.wifi.scan(self.interface.index, &names, fresh);
+        }
+        match result {
+            // Another program's scan is as good.
+            Err(error) if error.raw_os_error() != Some(libc::EBUSY) => {
+                self.next_scan = Some(now + self.scan_wait);
+                Err(Failure::new(ErrorCode::System, format!("the scan did not start: {error}")))
+            }
+            _ => {
+                self.scanning = Some(now + SCAN_TIME);
+                self.next_scan = None;
+                self.changes.status = true;
+                Ok(())
+            }
+        }
+    }
+
+    /// The radio was switched.
+    pub fn set_blocked(&mut self, blocked: bool, system: &mut System, now: Instant) {
+        if self.blocked == blocked {
+            return;
+        }
+        self.changes.status = true;
+        self.blocked = blocked;
+        if blocked {
+            self.log("Wi-Fi is switched off");
+            self.leave(system);
+            self.wanted = None;
+            self.scanning = None;
+            self.next_scan = None;
+            self.results.clear();
+            self.results_at = None;
+            self.changes.networks = true;
+        } else {
+            self.log("Wi-Fi is switched on");
+            self.paused = false;
+            self.bring_up(system);
+            self.next_scan = Some(now);
+            self.scan_wait = FIRST_SCAN;
+        }
+    }
+
+    // --- What a client sees -----------------------------------------------------------
+
+    pub fn networks(&self, system: &System, now: Instant) -> api::Networks {
+        let current = self.link.as_ref().filter(|link| link.phase == Phase::Up).map(|link| &link.bss.bssid);
+        networks(&self.results, system.store.all(), current, self.results_at.map(|at| now.saturating_duration_since(at)))
+    }
+
+    pub fn connected_to(&self, ssid: &[u8]) -> bool {
+        self.link.as_ref().is_some_and(|link| link.phase == Phase::Up && link.bss.ssid == ssid)
+    }
+
+    fn state(&self) -> State {
+        if self.blocked {
+            return State::Blocked;
+        }
+        let Some(link) = &self.link else {
+            return if self.wanted.is_some() { State::Searching } else { State::Disconnected };
+        };
+        match link.phase {
+            Phase::Authenticate | Phase::Confirm => State::Authenticating,
+            Phase::Associate | Phase::Join => State::Associating,
+            Phase::Handshake => State::Handshake,
+            Phase::Up if self.leasing.as_ref().is_some_and(|leasing| !leasing.bound) => State::GettingAddress,
+            Phase::Up => State::Connected,
+        }
+    }
+
+    pub fn status(&self, system: &mut System) -> Status {
+        let mut status = Status {
+            state: self.state(),
+            autoconnect: !self.paused,
+            scanning: self.scanning.is_some(),
+            interface: Some(self.interface.name.clone()),
+            mac: Some(mac_text(&self.interface.mac)),
+            network: self.wanted.as_ref().map(|wanted| wanted.profile.known.name.clone()),
+            error: self.error.clone(),
+            ..Status::default()
+        };
+        let Some(link) = &self.link else { return status };
+        status.network = Some(Name::of(&link.bss.ssid));
+        status.security = Some(kind(&link.bss));
+        status.bssid = Some(mac_text(&link.bss.bssid));
+        status.frequency_mhz = Some(link.bss.frequency);
+        let (number, band) = channel(link.bss.frequency);
+        status.channel = Some(number);
+        status.band = Some(band.to_string());
+        let mut signal = link.bss.signal;
+        if link.phase == Phase::Up {
+            let quality = system.wifi.quality(self.interface.index, &link.bss.bssid).unwrap_or_default();
+            signal = quality.signal.unwrap_or(signal);
+            status.rate_kbps = quality.rate.map(|rate| rate * 100);
+            self.add_addresses(&mut status, system);
+        }
+        status.signal_dbm = Some(signal);
+        status.quality = Some(api::quality(signal));
+        status
+    }
+
+    fn add_addresses(&self, status: &mut Status, system: &mut System) {
+        for entry in system.route.addresses(self.interface.index).unwrap_or_default() {
+            let text = format!("{}/{}", entry.address, entry.prefix);
+            match entry.address {
+                IpAddr::V4(_) if status.address.is_none() => status.address = Some(text),
+                IpAddr::V4(_) => {}
+                IpAddr::V6(_) => status.ipv6.push(text),
+            }
+        }
+        let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
+        status.gateway = rtnl::gateway(&read("/proc/net/route"), &self.interface.name).map(|gateway| gateway.to_string());
+        let lease = self.leasing.as_ref().and_then(|leasing| leasing.lease.as_ref());
+        status.dns = lease.map_or_else(
+            || read("/etc/resolv.conf").lines().filter_map(|line| line.strip_prefix("nameserver ")).map(|server| server.trim().to_string()).collect(),
+            |lease| lease.dns.iter().map(ToString::to_string).collect(),
+        );
+    }
+
+    // --- Joining ----------------------------------------------------------------------
+
+    /// With the results of a scan: join what was asked for, or a stored network.
+    fn choose(&mut self, system: &mut System, now: Instant) {
+        if self.link.is_some() || self.blocked {
+            return;
+        }
+        if let Some(wanted) = &self.wanted {
+            let ssid = wanted.profile.known.ssid();
+            let named: Vec<&Bss> = self.results.iter().filter(|bss| bss.ssid == ssid).collect();
+            let best = named
+                .iter()
+                .filter(|bss| wanted.profile.fits(kind(bss)))
+                // One that has just failed comes last.
+                .max_by_key(|bss| (!self.access_points.holds(&bss.bssid, now), bss.signal));
+            let (profile, seen) = (wanted.profile.clone(), named.first().map(|bss| kind(bss)));
+            match (best, seen) {
+                (Some(bss), _) => {
+                    let bss = (*bss).clone();
+                    self.start(profile, bss, None, system, now);
+                }
+                (None, Some(security)) => {
+                    let words = if security.supported() {
+                        format!("the network is {security} here, which is not what was stored or asked for")
+                    } else {
+                        format!("networks with {security} security are not joined")
+                    };
+                    self.give_up(ErrorCode::Security, words, &ssid);
+                }
+                (None, None) => self.try_again(ErrorCode::NotFound, "the network is not in reach".into(), &ssid, system, now),
+            }
+            return;
+        }
+        if !self.paused {
+            let held = |known: &Known, bss: &Bss| self.refused.holds(&known.ssid(), now) || self.access_points.holds(&bss.bssid, now);
+            if let Some((known, bss)) = automatic(system.store.all(), &self.results, held) {
+                let (profile, bss) = (Profile::stored(known), bss.clone());
+                self.start(profile, bss, None, system, now);
+                return;
+            }
+        }
+        self.plan_scan(system, now);
+    }
+
+    /// Without a connection, look for the stored networks now and then.
+    fn plan_scan(&mut self, system: &System, now: Instant) {
+        self.next_scan = None;
+        if !self.paused && !self.blocked && system.store.all().iter().any(|known| known.autoconnect) {
+            self.next_scan = Some(now + self.scan_wait);
+            self.scan_wait = (self.scan_wait * 2).min(LAST_SCAN);
+        }
+    }
+
+    fn give_up(&mut self, code: ErrorCode, message: String, ssid: &[u8]) {
+        self.log(&format!("{}: {message}", String::from_utf8_lossy(ssid)));
+        self.wanted = None;
+        self.error = Some(Failure { code, message, network: Some(Name::of(ssid)) });
+        self.changes.status = true;
+        // Then a stored network may do.
+        self.scan_wait = FIRST_SCAN;
+        self.next_scan = Some(Instant::now() + FIRST_SCAN);
+    }
+
+    fn try_again(&mut self, code: ErrorCode, message: String, ssid: &[u8], system: &mut System, now: Instant) {
+        match &mut self.wanted {
+            Some(wanted) if wanted.tries + 1 < TRIES => {
+                wanted.tries += 1;
+                self.log(&format!("{}: {message}; trying again", String::from_utf8_lossy(ssid)));
+                if let Err(failure) = self.scan(true, system, now) {
+                    self.give_up(failure.code, failure.message, ssid);
+                }
+            }
+            _ => self.give_up(code, message, ssid),
+        }
+    }
+
+    fn start(&mut self, mut profile: Profile, bss: Bss, previous: Option<Mac>, system: &mut System, now: Instant) {
+        let ssid = bss.ssid.clone();
+        let password = profile.known.password.as_deref();
+        let wpa3_only = profile.security == Some(Security::Wpa3);
+        let plan = match ie::plan(bss.capability, &bss.elements, &self.card.abilities, password, wpa3_only) {
+            Ok(plan) => plan,
+            Err(error) => {
+                let (code, words) = match error {
+                    PlanError::NoPassword => (ErrorCode::NeedsPassword, "the network needs a password"),
+                    PlanError::Security => (ErrorCode::Security, "networks of this kind are not joined"),
+                    PlanError::Card => (ErrorCode::Card, "the card cannot do what this network wants"),
+                };
+                self.refused.add(ssid.clone(), Duration::from_secs(60), Duration::from_secs(1800), now);
+                return self.give_up(code, words.into(), &ssid);
+            }
+        };
+        let with_psk = plan.akm.is_some() && plan.akm != Some(ie::AKM_SAE);
+        if with_psk && !password.is_some_and(|password| (8..=63).contains(&password.len()) || crypto::is_raw_psk(password)) {
+            self.refused.add(ssid.clone(), Duration::from_secs(60), Duration::from_secs(1800), now);
+            return self.give_up(ErrorCode::InvalidPassword, "a WPA2 password has 8 to 63 characters".into(), &ssid);
+        }
+        if plan.akm.is_none() {
+            profile.known.password = None;
+        }
+        if self.kept.as_ref().is_some_and(|kept| kept.0 != ssid) {
+            self.drop_address(system);
+        }
+        self.kept = None;
+        self.next_scan = None;
+        self.changes.status = true;
+        self.log(&format!(
+            "joining {} at {} ({}, {} dBm, {} MHz{})",
+            String::from_utf8_lossy(&ssid),
+            mac_text(&bss.bssid),
+            kind(&bss),
+            bss.signal,
+            bss.frequency,
+            if plan.hashed { ", hash to element" } else { "" }
+        ));
+        let steps = self.steps(system);
+        if plan.akm == Some(ie::AKM_SAE) && !steps {
+            self.refused.add(ssid.clone(), Duration::from_secs(60), Duration::from_secs(1800), now);
+            return self.give_up(ErrorCode::Card, "the card's driver joins by itself, which leaves out WPA3".into(), &ssid);
+        }
+        let mut link = Link {
+            profile,
+            bss,
+            plan,
+            phase: if steps { Phase::Authenticate } else { Phase::Join },
+            previous,
+            sae: None,
+            tokens: 0,
+            supplicant: None,
+            early: Vec::new(),
+            deadline: Some(now + if steps { STEP_TIME } else { STEP_TIME * 2 }),
+        };
+        if let Err(error) = self.first_step(&mut link, steps, system) {
+            self.link = Some(link);
+            return self.fail(ErrorCode::System, format!("the kernel did not begin: {error}"), system, now);
+        }
+        self.link = Some(link);
+    }
+
+    fn first_step(&self, link: &mut Link, steps: bool, system: &mut System) -> io::Result<()> {
+        let password = link.profile.known.password.clone().map(Zeroizing::new).unwrap_or_default();
+        let (own, peer) = (self.interface.mac, link.bss.bssid);
+        let mut message = None;
+        if link.plan.akm == Some(ie::AKM_SAE) {
+            let sae = Sae::new(link.plan.hashed, &password, &link.bss.ssid, &own, &peer).ok_or(io::ErrorKind::InvalidInput)?;
+            message = Some(sae.commit(None));
+            link.sae = Some(sae);
+        } else if link.plan.akm.is_some() {
+            let psk = crypto::psk(&password, &link.bss.ssid);
+            link.supplicant = Supplicant::new(&link.plan, psk, peer, own, &link.bss.elements);
+        }
+        let join = Join { interface: self.interface.index, bss: &link.bss, plan: &link.plan, previous: link.previous };
+        if steps { system.wifi.authenticate(&join, message.as_deref()) } else { system.wifi.connect(&join) }
+    }
+
+    /// Joining failed, or the connection is over.
+    fn fail(&mut self, code: ErrorCode, message: String, system: &mut System, now: Instant) {
+        let Some(link) = self.link.take() else { return };
+        let ssid = link.bss.ssid.clone();
+        self.tell_kernel(&link, system);
+        self.changes.status = true;
+        let was_up = link.phase == Phase::Up;
+        if was_up || link.previous.is_some() {
+            // The address stays for a while: the same network may be back at once.
+            self.kept = Some((ssid.clone(), now + KEEP_ADDRESS));
+        }
+        if was_up && code == ErrorCode::LinkLost {
+            // It worked, so the access point has a fair chance with the others.
+            self.access_points.add(link.bss.bssid, Duration::from_secs(1), Duration::from_secs(60), now);
+        } else {
+            self.access_points.add(link.bss.bssid, Duration::from_secs(5), Duration::from_secs(300), now);
+        }
+        if code == ErrorCode::WrongPassword {
+            self.refused.add(ssid.clone(), Duration::from_secs(60), Duration::from_secs(1800), now);
+            return self.give_up(code, message, &ssid);
+        }
+        if self.wanted.is_some() {
+            return self.try_again(code, message, &ssid, system, now);
+        }
+        self.log(&format!("{}: {message}", String::from_utf8_lossy(&ssid)));
+        self.error = Some(Failure { code, message, network: Some(Name::of(&ssid)) });
+        self.scan_wait = FIRST_SCAN;
+        self.next_scan = Some(now);
+    }
+
+    fn tell_kernel(&self, link: &Link, system: &mut System) {
+        let steps = self.steps(system);
+        // It may have ended by itself, and then there is nothing to leave.
+        let _ = match link.phase {
+            Phase::Authenticate | Phase::Confirm => system.wifi.forget(self.interface.index, &link.bss.bssid),
+            _ => system.wifi.leave(self.interface.index, &link.bss.bssid, steps),
+        };
+    }
+
+    /// Leave for good: the address goes too.
+    fn leave(&mut self, system: &mut System) {
+        if let Some(link) = self.link.take() {
+            self.tell_kernel(&link, system);
+            self.log(&format!("left {}", String::from_utf8_lossy(&link.bss.ssid)));
+        }
+        self.kept = None;
+        self.drop_address(system);
+        self.changes.status = true;
+        self.changes.networks = true;
+    }
+
+    fn drop_address(&mut self, system: &mut System) {
+        self.addressed = None;
+        let Some(leasing) = &mut self.leasing else { return };
+        leasing.stop();
+        if let Err(error) = system.route.flush(self.interface.index) {
+            self.log(&format!("the address stays: {error}"));
+        }
+    }
+
+    /// The daemon ends.
+    pub fn end(&mut self, system: &mut System) {
+        self.leave(system);
+    }
+
+    // --- What the kernel tells --------------------------------------------------------
+
+    pub fn event(&mut self, event: &Event, system: &mut System, now: Instant) {
+        match event.command {
+            command::NEW_SCAN_RESULTS | command::SCAN_ABORTED => return self.scanned(system, now),
+            command::NOTIFY_CQM if event.weak_signal => {
+                if self.link.as_ref().is_some_and(|link| link.phase == Phase::Up) {
+                    self.roam_wait = FIRST_ROAM_SCAN;
+                    self.next_scan = Some(now);
+                }
+                return;
+            }
+            _ => {}
+        }
+        let steps = self.steps(system);
+        let Some(link) = &self.link else { return };
+        // The third address of a management frame is that of the BSS.
+        let ours = event.address(2).or(event.mac) == Some(link.bss.bssid);
+        match (event.command, link.phase) {
+            (command::AUTHENTICATE, Phase::Authenticate | Phase::Confirm) if steps && ours => self.authenticated(event, system, now),
+            (command::ASSOCIATE, Phase::Associate) if steps && ours => {
+                if event.timed_out {
+                    self.fail(ErrorCode::Timeout, "the access point does not answer".into(), system, now);
+                } else {
+                    // After the capabilities.
+                    self.associated(event.field(2).unwrap_or(1), system, now);
+                }
+            }
+            (command::CONNECT, Phase::Join) if !steps => {
+                if event.timed_out {
+                    self.fail(ErrorCode::Timeout, "the access point does not answer".into(), system, now);
+                } else {
+                    self.associated(event.status.unwrap_or(1), system, now);
+                }
+            }
+            // Before the association such a frame is about the last connection.
+            (command::DEAUTHENTICATE | command::DISASSOCIATE, Phase::Handshake | Phase::Up) if steps && ours => {
+                let by_us = event.address(1) == Some(self.interface.mac);
+                self.lost(event.field(0), by_us, system, now);
+            }
+            (command::DISCONNECT, Phase::Handshake | Phase::Up) if !steps => self.lost(event.reason, false, system, now),
+            // The card changed the access point: the keys are new, so join again.
+            (command::ROAM, Phase::Handshake | Phase::Up) if !steps => {
+                self.fail(ErrorCode::LinkLost, "the card changed to another access point".into(), system, now);
+            }
+            _ => {}
+        }
+    }
+
+    fn lost(&mut self, reason: Option<u16>, by_us: bool, system: &mut System, now: Instant) {
+        let Some(link) = &self.link else { return };
+        let with_psk = link.plan.akm != Some(ie::AKM_SAE);
+        if link.phase == Phase::Handshake && with_psk && link.supplicant.as_ref().is_some_and(Supplicant::password_doubted) {
+            return self.fail(ErrorCode::WrongPassword, "the password is wrong".into(), system, now);
+        }
+        let words = match (by_us, reason) {
+            (true, _) => "the access point is out of reach".to_string(),
+            (false, Some(reason)) => format!("the access point ended the connection: {}", reason_text(reason)),
+            (false, None) => "the connection ended".to_string(),
+        };
+        self.fail(ErrorCode::LinkLost, words, system, now);
+    }
+
+    fn scanned(&mut self, system: &mut System, now: Instant) {
+        match system.wifi.scan_results(self.interface.index) {
+            Ok(mut results) => {
+                results.retain(|bss| u128::from(bss.age_ms) < SCAN_TIME.as_millis());
+                self.results = results;
+                self.results_at = Some(now);
+            }
+            Err(error) => self.log(&format!("no results of the scan: {error}")),
+        }
+        self.scanning = None;
+        self.changes.networks = true;
+        self.changes.status = true;
+        if self.link.as_ref().is_some_and(|link| link.phase == Phase::Up) {
+            self.maybe_roam(system, now);
+        } else {
+            self.choose(system, now);
+        }
+    }
+
+    fn maybe_roam(&mut self, system: &mut System, now: Instant) {
+        let Some(link) = &self.link else { return };
+        let quality = system.wifi.quality(self.interface.index, &link.bss.bssid).unwrap_or_default();
+        let Some(signal) = quality.signal.filter(|signal| *signal < system.options.roam_below) else { return };
+        let current = link.bss.bssid;
+        let stored = link.profile.security.unwrap_or_else(|| kind(&link.bss));
+        let held = |bss: &Bss| self.access_points.holds(&bss.bssid, now);
+        if let Some(bss) = roam(&self.results, &link.bss.ssid, stored, &current, signal, held).cloned() {
+            let profile = link.profile.clone();
+            self.log(&format!("{signal} dBm here, changing to a stronger access point"));
+            // The kernel leaves the old one when we authenticate with the new one, or in
+            // the driver's own way.
+            self.start(profile, bss, Some(current), system, now);
+        } else {
+            self.next_scan = Some(now + self.roam_wait);
+            self.roam_wait = (self.roam_wait * 2).min(LAST_ROAM_SCAN);
+        }
+    }
+
+    fn authenticated(&mut self, event: &Event, system: &mut System, now: Instant) {
+        let Some(link) = &mut self.link else { return };
+        if event.timed_out {
+            let failure = if link.phase == Phase::Confirm {
+                // Some access points say nothing to a wrong confirm message.
+                (ErrorCode::WrongPassword, "the password is wrong, or the access point stopped answering")
+            } else {
+                (ErrorCode::Timeout, "the access point does not answer")
+            };
+            return self.fail(failure.0, failure.1.into(), system, now);
+        }
+        let (Some(sequence), Some(status)) = (event.field(2), event.field(4)) else { return };
+        let body = event.frame.get(30..).unwrap_or_default();
+        let join = Join { interface: self.interface.index, bss: &link.bss, plan: &link.plan, previous: link.previous };
+        let Some(sae) = &mut link.sae else {
+            if status != 0 {
+                let words = format!("the access point refused the authentication: {}", status_text(status));
+                return self.fail(ErrorCode::Rejected, words, system, now);
+            }
+            return self.associate(system, now);
+        };
+        let result = match (sequence, link.phase) {
+            (1, Phase::Authenticate) if status == STATUS_ANTI_CLOGGING && link.tokens < 3 => sae.token(body).map(|token| {
+                link.tokens += 1;
+                Some(sae.commit(Some(&token)))
+            }),
+            (1, Phase::Authenticate) => sae.receive_commit(status, body).map(|()| {
+                link.phase = Phase::Confirm;
+                sae.confirm()
+            }),
+            (2, Phase::Confirm) => sae.receive_confirm(status, body).map(|pmk| {
+                link.supplicant = Supplicant::new(&link.plan, pmk, link.bss.bssid, self.interface.mac, &link.bss.elements);
+                None
+            }),
+            // Sent twice.
+            _ => return,
+        };
+        match result {
+            Ok(Some(message)) => {
+                link.deadline = Some(now + STEP_TIME);
+                if let Err(error) = system.wifi.authenticate(&join, Some(&message)) {
+                    self.fail(ErrorCode::System, format!("the kernel did not go on: {error}"), system, now);
+                }
+            }
+            Ok(None) => self.associate(system, now),
+            Err(SaeError::Confirm | SaeError::Refused(STATUS_CHALLENGE_FAILURE)) => {
+                self.fail(ErrorCode::WrongPassword, "the password is wrong".into(), system, now);
+            }
+            // Status 1 to the confirm message is how others say it.
+            Err(SaeError::Refused(1)) if link.phase == Phase::Confirm => {
+                self.fail(ErrorCode::WrongPassword, "the password is wrong".into(), system, now);
+            }
+            Err(SaeError::Refused(status)) => {
+                let words = format!("the access point refused the authentication: {}", status_text(status));
+                self.fail(ErrorCode::Rejected, words, system, now);
+            }
+            Err(SaeError::Malformed) => {
+                self.fail(ErrorCode::Rejected, "the access point's authentication is outside of the standard".into(), system, now);
+            }
+        }
+    }
+
+    fn associate(&mut self, system: &mut System, now: Instant) {
+        let Some(link) = &mut self.link else { return };
+        link.phase = Phase::Associate;
+        link.deadline = Some(now + STEP_TIME);
+        self.changes.status = true;
+        let join = Join { interface: self.interface.index, bss: &link.bss, plan: &link.plan, previous: link.previous };
+        if let Err(error) = system.wifi.associate(&join) {
+            self.fail(ErrorCode::System, format!("the kernel did not associate: {error}"), system, now);
+        }
+    }
+
+    fn associated(&mut self, status: u16, system: &mut System, now: Instant) {
+        let Some(link) = &mut self.link else { return };
+        if status != 0 {
+            let words = format!("the access point refused the association: {}", status_text(status));
+            return self.fail(ErrorCode::Rejected, words, system, now);
+        }
+        self.changes.status = true;
+        if link.plan.akm.is_none() {
+            return self.joined(system, now);
+        }
+        link.phase = Phase::Handshake;
+        link.deadline = Some(now + HANDSHAKE_TIME);
+        for frame in std::mem::take(&mut link.early) {
+            self.key_frame(&frame, system, now);
+        }
+    }
+
+    /// Frames of the packet socket.
+    pub fn receive(&mut self, system: &mut System, now: Instant) {
+        loop {
+            let (from, frame) = match self.socket.receive() {
+                Ok(Some(frame)) => frame,
+                Ok(None) => return,
+                Err(error) => return self.log(&format!("no key frames: {error}")),
+            };
+            let Some(link) = self.link.as_mut().filter(|link| link.bss.bssid == from) else { continue };
+            match link.phase {
+                Phase::Handshake | Phase::Up => self.key_frame(&frame, system, now),
+                Phase::Associate | Phase::Join if link.early.len() < 4 => link.early.push(frame),
+                _ => {}
+            }
+        }
+    }
+
+    fn key_frame(&mut self, frame: &[u8], system: &mut System, now: Instant) {
+        let Some(link) = &mut self.link else { return };
+        let Some(supplicant) = &mut link.supplicant else { return };
+        let actions = match supplicant.receive(frame) {
+            Ok(actions) => actions,
+            Err(KeyError::Ignored(why)) => return self.log(&format!("a key frame is ignored: {why}")),
+            Err(KeyError::Downgrade) => {
+                let words = "the access point said other things in its beacon than in the handshake";
+                return self.fail(ErrorCode::Security, words.into(), system, now);
+            }
+        };
+        let (bssid, plan, index) = (link.bss.bssid, link.plan.clone(), self.interface.index);
+        for action in actions {
+            let result = match action {
+                Action::Send(frame) => self.socket.send(&bssid, &frame),
+                Action::InstallPairwise(key) => system.wifi.install_key(index, Some(&bssid), 0, plan.pairwise, &key, None),
+                Action::InstallGroup { management, index: number, key, sequence } => {
+                    let cipher = if management { plan.management.unwrap_or_default() } else { plan.group };
+                    system.wifi.install_key(index, None, number, cipher, &key, Some(&sequence))
+                }
+                Action::Complete => {
+                    let result = system.wifi.open_port(index, &bssid);
+                    if result.is_ok() {
+                        self.joined(system, now);
+                    }
+                    result
+                }
+            };
+            if let Err(error) = result {
+                return self.fail(ErrorCode::System, format!("the kernel did not take the handshake: {error}"), system, now);
+            }
+        }
+    }
+
+    fn joined(&mut self, system: &mut System, now: Instant) {
+        let Some(link) = &mut self.link else { return };
+        link.phase = Phase::Up;
+        link.deadline = None;
+        link.early.clear();
+        let known = &mut link.profile.known;
+        let air = kind(&link.bss);
+        // Once WPA3 alone, it stays so.
+        known.security = if link.profile.security == Some(Security::Wpa3) { Security::Wpa3 } else { air };
+        link.profile.security = Some(known.security);
+        known.hidden |= link.bss.hidden;
+        let (known, bssid, ssid) = (known.clone(), link.bss.bssid, link.bss.ssid.clone());
+        self.log(&format!("joined {} at {}", String::from_utf8_lossy(&ssid), mac_text(&bssid)));
+        self.wanted = None;
+        self.error = None;
+        self.access_points.remove(&bssid);
+        self.refused.remove(&ssid);
+        self.scan_wait = FIRST_SCAN;
+        self.roam_wait = FIRST_ROAM_SCAN;
+        self.changes = Changes { status: true, networks: true, known: true };
+        if let Err(error) = system.store.joined(known) {
+            self.log(&format!("the network is not stored: {error}"));
+        }
+        // A card without this has no roaming by signal.
+        if let Err(error) = system.wifi.watch_signal(self.interface.index, system.options.roam_below) {
+            self.log(&format!("the card does not watch the signal: {error}"));
+        }
+        let same = self.addressed.as_ref() == Some(&ssid);
+        self.addressed = Some(ssid);
+        if let Some(leasing) = &mut self.leasing {
+            let outcome = leasing.start(same, now);
+            self.leased(outcome, system);
+        }
+    }
+
+    // --- The address ------------------------------------------------------------------
+
+    fn leased(&mut self, outcome: Outcome, system: &mut System) {
+        match outcome {
+            Outcome::Nothing => return,
+            Outcome::Bound => {
+                self.error = self.error.take().filter(|error| error.code != ErrorCode::NoAddress);
+                let address = system.route.addresses(self.interface.index).unwrap_or_default();
+                let address = address.iter().find(|entry| entry.address.is_ipv4()).map_or_else(|| "none".into(), |entry| entry.address.to_string());
+                self.log(&format!("address {address}"));
+            }
+            Outcome::Failed => {
+                let error = self.leasing.as_ref().and_then(|leasing| leasing.error.clone()).unwrap_or_default();
+                self.log(&format!("no address: {error}"));
+                self.error = Some(Failure { code: ErrorCode::NoAddress, message: error, network: self.addressed.as_deref().map(Name::of) });
+            }
+            Outcome::Expired => {
+                self.log("the lease of the address is over");
+                if let Err(error) = system.route.flush(self.interface.index) {
+                    self.log(&format!("the address stays: {error}"));
+                }
+            }
+        }
+        self.changes.status = true;
+    }
+
+    /// A child of the daemon has ended.
+    pub fn child_ended(&mut self, system: &mut System, now: Instant) {
+        if let Some(leasing) = &mut self.leasing {
+            let outcome = leasing.child_ended(now);
+            self.leased(outcome, system);
+        }
+    }
+
+    // --- Time -------------------------------------------------------------------------
+
+    pub fn deadline(&self) -> Option<Instant> {
+        let up = self.link.as_ref().is_some_and(|link| link.phase == Phase::Up);
+        let leasing = self.leasing.as_ref().filter(|_| up).and_then(Leasing::deadline);
+        let link = self.link.as_ref().and_then(|link| link.deadline);
+        let kept = self.kept.as_ref().map(|kept| kept.1);
+        [self.scanning, self.next_scan, leasing, link, kept].into_iter().flatten().min()
+    }
+
+    pub fn tick(&mut self, system: &mut System, now: Instant) {
+        let due = |at: Option<Instant>| at.is_some_and(|at| at <= now);
+        if due(self.kept.as_ref().map(|kept| kept.1)) {
+            self.kept = None;
+            self.drop_address(system);
+        }
+        if due(self.link.as_ref().and_then(|link| link.deadline)) {
+            self.too_late(system, now);
+        }
+        if due(self.scanning) {
+            self.log("the scan did not end");
+            self.scanned(system, now);
+        }
+        if due(self.next_scan) {
+            self.next_scan = None;
+            if let Err(failure) = self.scan(false, system, now) {
+                self.log(&failure.message);
+            }
+        }
+        if self.link.as_ref().is_some_and(|link| link.phase == Phase::Up) {
+            if let Some(leasing) = &mut self.leasing {
+                let outcome = leasing.tick(now);
+                self.leased(outcome, system);
+            }
+        }
+    }
+
+    fn too_late(&mut self, system: &mut System, now: Instant) {
+        let Some(link) = &self.link else { return };
+        let doubted = link.plan.akm != Some(ie::AKM_SAE) && link.supplicant.as_ref().is_some_and(Supplicant::password_doubted);
+        let (code, words) = match link.phase {
+            Phase::Confirm => (ErrorCode::WrongPassword, "the password is wrong, or the access point stopped answering"),
+            Phase::Handshake if doubted => (ErrorCode::WrongPassword, "the password is wrong"),
+            Phase::Handshake => (ErrorCode::Timeout, "the 4-way handshake did not end"),
+            _ => (ErrorCode::Timeout, "the access point does not answer"),
+        };
+        self.fail(code, words.into(), system, now);
+    }
+}

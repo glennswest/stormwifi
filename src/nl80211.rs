@@ -1,0 +1,466 @@
+//! The kernel's interface to Wi-Fi cards, from its UAPI (include/uapi/linux/nl80211.h).
+
+use crate::ie::{self, Abilities, Plan};
+use crate::netlink::{attributes, generic, get, get_u16, get_u32, number, Attributes, Family, Message, Socket, DUMP};
+use crate::Mac;
+use std::io;
+
+pub mod command {
+    pub const GET_WIPHY: u8 = 1;
+    pub const GET_INTERFACE: u8 = 5;
+    pub const SET_INTERFACE: u8 = 6;
+    pub const NEW_INTERFACE: u8 = 7;
+    pub const DELETE_INTERFACE: u8 = 8;
+    pub const NEW_KEY: u8 = 11;
+    pub const GET_STATION: u8 = 17;
+    pub const SET_STATION: u8 = 18;
+    pub const GET_SCAN: u8 = 32;
+    pub const TRIGGER_SCAN: u8 = 33;
+    pub const NEW_SCAN_RESULTS: u8 = 34;
+    pub const SCAN_ABORTED: u8 = 35;
+    pub const AUTHENTICATE: u8 = 37;
+    pub const ASSOCIATE: u8 = 38;
+    pub const DEAUTHENTICATE: u8 = 39;
+    pub const DISASSOCIATE: u8 = 40;
+    pub const CONNECT: u8 = 46;
+    pub const ROAM: u8 = 47;
+    pub const DISCONNECT: u8 = 48;
+    pub const SET_CQM: u8 = 63;
+    pub const NOTIFY_CQM: u8 = 64;
+}
+
+mod attribute {
+    pub const WIPHY: u16 = 1;
+    pub const INTERFACE: u16 = 3;
+    pub const INTERFACE_NAME: u16 = 4;
+    pub const INTERFACE_TYPE: u16 = 5;
+    pub const MAC: u16 = 6;
+    pub const STATION_INFO: u16 = 21;
+    pub const FREQUENCY: u16 = 38;
+    pub const IE: u16 = 42;
+    pub const MAX_SCAN_SSIDS: u16 = 43;
+    pub const SCAN_SSIDS: u16 = 45;
+    pub const BSS: u16 = 47;
+    pub const SUPPORTED_COMMANDS: u16 = 50;
+    pub const FRAME: u16 = 51;
+    pub const SSID: u16 = 52;
+    pub const AUTH_TYPE: u16 = 53;
+    pub const REASON: u16 = 54;
+    pub const CIPHER_SUITES: u16 = 57;
+    pub const TIMED_OUT: u16 = 65;
+    pub const USE_MFP: u16 = 66;
+    pub const STATION_FLAGS: u16 = 67;
+    pub const CONTROL_PORT: u16 = 68;
+    pub const PRIVACY: u16 = 70;
+    pub const STATUS: u16 = 72;
+    pub const PAIRWISE_SUITES: u16 = 73;
+    pub const GROUP_SUITE: u16 = 74;
+    pub const WPA_VERSIONS: u16 = 75;
+    pub const AKM_SUITES: u16 = 76;
+    pub const PREVIOUS_BSSID: u16 = 79;
+    pub const KEY: u16 = 80;
+    pub const CQM: u16 = 94;
+    pub const LOCAL_STATE_CHANGE: u16 = 95;
+    pub const FEATURE_FLAGS: u16 = 143;
+    pub const AUTH_DATA: u16 = 156;
+    pub const SCAN_FLAGS: u16 = 158;
+    pub const SPLIT_WIPHY_DUMP: u16 = 174;
+    pub const SOCKET_OWNER: u16 = 204;
+}
+
+const STATION_TYPE: u32 = 2;
+const FEATURE_SAE: u32 = 1 << 5;
+const AUTH_OPEN: u32 = 0;
+const AUTH_SAE: u32 = 4;
+const SCAN_FLUSH: u32 = 1 << 1;
+const FLAG_AUTHORIZED: u32 = 1 << 1;
+
+/// A card.
+#[derive(Debug, Clone, Default)]
+pub struct Card {
+    pub max_ssids: usize,
+    pub commands: Vec<u32>,
+    pub abilities: Abilities,
+}
+
+impl Card {
+    /// Whether authentication and association are separate steps, which we take. If not,
+    /// the driver does both.
+    pub fn takes_steps(&self) -> bool {
+        self.commands.contains(&u32::from(command::AUTHENTICATE))
+    }
+}
+
+/// An interface in station mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Interface {
+    pub index: u32,
+    pub name: String,
+    pub mac: Mac,
+    pub wiphy: u32,
+}
+
+/// An access point that a scan found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bss {
+    pub bssid: Mac,
+    pub ssid: Vec<u8>,
+    /// MHz.
+    pub frequency: u32,
+    /// dBm.
+    pub signal: i32,
+    pub capability: u16,
+    /// The elements of its probe response, or of its beacon.
+    pub elements: Vec<u8>,
+    /// Its beacon does not say its name.
+    pub hidden: bool,
+    /// How long ago it was heard.
+    pub age_ms: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Event {
+    pub command: u8,
+    pub interface: Option<u32>,
+    pub mac: Option<Mac>,
+    /// The management frame, with its header of 24 octets.
+    pub frame: Vec<u8>,
+    pub timed_out: bool,
+    pub status: Option<u16>,
+    pub reason: Option<u16>,
+    pub weak_signal: bool,
+}
+
+impl Event {
+    fn parse(message: &Message) -> Option<Self> {
+        let body = message.payload.get(4..)?;
+        let threshold = get(body, attribute::CQM).and_then(|cqm| get_u32(cqm, 3));
+        Some(Self {
+            command: message.payload[0],
+            interface: get_u32(body, attribute::INTERFACE),
+            mac: get(body, attribute::MAC).and_then(|mac| mac.try_into().ok()),
+            frame: get(body, attribute::FRAME).unwrap_or_default().to_vec(),
+            timed_out: get(body, attribute::TIMED_OUT).is_some(),
+            status: get_u16(body, attribute::STATUS),
+            reason: get_u16(body, attribute::REASON),
+            weak_signal: threshold == Some(0),
+        })
+    }
+
+    /// A number of the frame's body, from the octet `at` after the header.
+    pub fn field(&self, at: usize) -> Option<u16> {
+        Some(u16::from_le_bytes(self.frame.get(24 + at..26 + at)?.try_into().ok()?))
+    }
+
+    /// The address at one of the three places of the header.
+    pub fn address(&self, place: usize) -> Option<Mac> {
+        self.frame.get(4 + place * 6..10 + place * 6)?.try_into().ok()
+    }
+}
+
+/// What the card says of the link.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LinkQuality {
+    pub signal: Option<i32>,
+    /// The speed of sending, in units of 100 kbit/s.
+    pub rate: Option<u32>,
+}
+
+pub struct Wifi {
+    socket: Socket,
+    events: Socket,
+    family: Family,
+}
+
+/// What an association needs, in one step or in two.
+pub struct Join<'a> {
+    pub interface: u32,
+    pub bss: &'a Bss,
+    pub plan: &'a Plan,
+    /// The access point of the same network that we come from.
+    pub previous: Option<Mac>,
+}
+
+fn suites(list: &[u32]) -> Vec<u8> {
+    list.iter().flat_map(|suite| suite.to_ne_bytes()).collect()
+}
+
+fn on(interface: u32) -> Attributes {
+    Attributes::new().u32(attribute::INTERFACE, interface)
+}
+
+impl Join<'_> {
+    fn base(&self) -> Attributes {
+        on(self.interface)
+            .bytes(attribute::MAC, &self.bss.bssid)
+            .bytes(attribute::SSID, &self.bss.ssid)
+            .u32(attribute::FREQUENCY, self.bss.frequency)
+    }
+
+    fn with_security(&self, one_step: bool) -> Attributes {
+        let plan = self.plan;
+        let mut all = self.base().flag(attribute::SOCKET_OWNER).maybe(self.previous, |all, mac| all.bytes(attribute::PREVIOUS_BSSID, &mac));
+        if let Some(akm) = plan.akm {
+            // The version is that of the kernel's enum nl80211_wpa_versions.
+            let version = if akm == ie::AKM_SAE { 1 << 2 } else { 1 << 1 };
+            all = all
+                .bytes(attribute::IE, &plan.elements)
+                .bytes(attribute::PAIRWISE_SUITES, &suites(&[plan.pairwise]))
+                .u32(attribute::GROUP_SUITE, plan.group)
+                .bytes(attribute::AKM_SUITES, &suites(&[akm]))
+                .u32(attribute::WPA_VERSIONS, version)
+                // Only our key frames pass until we open the port.
+                .flag(attribute::CONTROL_PORT)
+                .u32(attribute::USE_MFP, u32::from(plan.management.is_some()));
+            if one_step {
+                all = all.flag(attribute::PRIVACY);
+            }
+        }
+        if one_step { all.u32(attribute::AUTH_TYPE, AUTH_OPEN) } else { all }
+    }
+}
+
+impl Wifi {
+    pub fn open() -> io::Result<Self> {
+        let mut socket = Socket::open(libc::NETLINK_GENERIC)?;
+        let family = Family::find(&mut socket, "nl80211")?;
+        let events = Socket::events(libc::NETLINK_GENERIC)?;
+        for name in ["config", "scan", "mlme"] {
+            events.join(family.group(name).ok_or(io::ErrorKind::NotFound)?)?;
+        }
+        Ok(Self { socket, events, family })
+    }
+
+    pub fn raw(&self) -> std::os::fd::RawFd {
+        self.events.raw()
+    }
+
+    pub fn events(&self) -> io::Result<Vec<Event>> {
+        Ok(self.events.receive()?.iter().filter(|message| message.kind == self.family.number).filter_map(Event::parse).collect())
+    }
+
+    /// The bodies of the answers, from after the header of generic netlink.
+    pub fn ask(&mut self, command: u8, flags: u16, attributes: &Attributes) -> io::Result<Vec<Vec<u8>>> {
+        let answers = self.socket.request(self.family.number, flags, &generic(command, attributes))?;
+        Ok(answers.into_iter().filter_map(|message| message.payload.get(4..).map(<[u8]>::to_vec)).collect())
+    }
+
+    fn tell(&mut self, command: u8, attributes: &Attributes) -> io::Result<()> {
+        self.ask(command, 0, attributes).map(|_| ())
+    }
+
+    pub fn interfaces(&mut self) -> io::Result<Vec<Interface>> {
+        let answers = self.ask(command::GET_INTERFACE, DUMP, &Attributes::new())?;
+        Ok(answers.iter().filter_map(|answer| interface(answer)).collect())
+    }
+
+    /// Change the kind of an interface: 2 is a station, 3 an access point.
+    pub fn set_type(&mut self, interface: u32, kind: u32) -> io::Result<()> {
+        self.tell(command::SET_INTERFACE, &on(interface).u32(attribute::INTERFACE_TYPE, kind))
+    }
+
+    pub fn card(&mut self, wiphy: u32) -> io::Result<Card> {
+        // Without the flag the kernel leaves out what it learned later.
+        let request = Attributes::new().u32(attribute::WIPHY, wiphy).flag(attribute::SPLIT_WIPHY_DUMP);
+        let answers = self.ask(command::GET_WIPHY, DUMP, &request)?;
+        let mut card = Card::default();
+        for answer in answers.iter().filter(|answer| get_u32(answer, attribute::WIPHY) == Some(wiphy)) {
+            add_to_card(&mut card, answer);
+        }
+        Ok(card)
+    }
+
+    /// Start a scan. `ssids` are asked for by name, which hidden networks answer.
+    pub fn scan(&mut self, interface: u32, ssids: &[Vec<u8>], fresh: bool) -> io::Result<()> {
+        let mut names = Attributes::new().bytes(1, &[]);
+        for (at, ssid) in ssids.iter().enumerate() {
+            names = names.bytes(at as u16 + 2, ssid);
+        }
+        let mut request = on(interface).nested(attribute::SCAN_SSIDS, names);
+        if fresh {
+            request = request.u32(attribute::SCAN_FLAGS, SCAN_FLUSH);
+        }
+        self.tell(command::TRIGGER_SCAN, &request)
+    }
+
+    pub fn scan_results(&mut self, interface: u32) -> io::Result<Vec<Bss>> {
+        let answers = self.ask(command::GET_SCAN, DUMP, &on(interface))?;
+        Ok(answers.iter().filter_map(|answer| bss(get(answer, attribute::BSS)?)).collect())
+    }
+
+    /// Open System authentication, or a message of SAE from its transaction number on.
+    pub fn authenticate(&mut self, join: &Join, sae: Option<&[u8]>) -> io::Result<()> {
+        let kind = if sae.is_some() { AUTH_SAE } else { AUTH_OPEN };
+        self.tell(command::AUTHENTICATE, &join.base().u32(attribute::AUTH_TYPE, kind).maybe(sae, |all, data| all.bytes(attribute::AUTH_DATA, data)))
+    }
+
+    pub fn associate(&mut self, join: &Join) -> io::Result<()> {
+        self.tell(command::ASSOCIATE, &join.with_security(false))
+    }
+
+    /// Both steps in one, by the driver.
+    pub fn connect(&mut self, join: &Join) -> io::Result<()> {
+        self.tell(command::CONNECT, &join.with_security(true))
+    }
+
+    /// Leave, or give up what was begun. The reason 3: the station is leaving.
+    pub fn leave(&mut self, interface: u32, bssid: &Mac, steps: bool) -> io::Result<()> {
+        let request = on(interface).u16(attribute::REASON, 3);
+        if steps {
+            self.tell(command::DEAUTHENTICATE, &request.bytes(attribute::MAC, bssid))
+        } else {
+            self.tell(command::DISCONNECT, &request)
+        }
+    }
+
+    /// Forget an authentication without telling the access point.
+    pub fn forget(&mut self, interface: u32, bssid: &Mac) -> io::Result<()> {
+        self.tell(command::DEAUTHENTICATE, &on(interface).u16(attribute::REASON, 3).bytes(attribute::MAC, bssid).flag(attribute::LOCAL_STATE_CHANGE))
+    }
+
+    /// `to`: the access point for its pairwise key, none for a group key.
+    pub fn install_key(&mut self, interface: u32, to: Option<&Mac>, index: u8, cipher: u32, key: &[u8], sequence: Option<&[u8; 6]>) -> io::Result<()> {
+        let inner = Attributes::new()
+            .bytes(1, key)
+            .u8(2, index)
+            .u32(3, cipher)
+            .maybe(sequence, |all, sequence| all.bytes(4, sequence))
+            .u32(7, u32::from(to.is_some()));
+        self.tell(command::NEW_KEY, &on(interface).maybe(to, |all, mac| all.bytes(attribute::MAC, mac)).nested(attribute::KEY, inner))
+    }
+
+    /// Let everything pass, now that the keys are there.
+    pub fn open_port(&mut self, interface: u32, bssid: &Mac) -> io::Result<()> {
+        // The mask, and the value.
+        let flags = suites(&[FLAG_AUTHORIZED, FLAG_AUTHORIZED]);
+        self.tell(command::SET_STATION, &on(interface).bytes(attribute::MAC, bssid).bytes(attribute::STATION_FLAGS, &flags))
+    }
+
+    /// An event when the signal goes below this, in dBm.
+    pub fn watch_signal(&mut self, interface: u32, below: i32) -> io::Result<()> {
+        const HYSTERESIS: u32 = 4;
+        self.tell(command::SET_CQM, &on(interface).nested(attribute::CQM, Attributes::new().bytes(1, &below.to_ne_bytes()).u32(2, HYSTERESIS)))
+    }
+
+    pub fn quality(&mut self, interface: u32, bssid: &Mac) -> io::Result<LinkQuality> {
+        let answers = self.ask(command::GET_STATION, 0, &on(interface).bytes(attribute::MAC, bssid))?;
+        Ok(answers.first().and_then(|answer| get(answer, attribute::STATION_INFO)).map(quality).unwrap_or_default())
+    }
+}
+
+fn interface(answer: &[u8]) -> Option<Interface> {
+    if get_u32(answer, attribute::INTERFACE_TYPE)? != STATION_TYPE {
+        return None;
+    }
+    let name = get(answer, attribute::INTERFACE_NAME)?;
+    Some(Interface {
+        index: get_u32(answer, attribute::INTERFACE)?,
+        name: String::from_utf8_lossy(name.strip_suffix(&[0]).unwrap_or(name)).into_owned(),
+        mac: get(answer, attribute::MAC)?.try_into().ok()?,
+        wiphy: get_u32(answer, attribute::WIPHY)?,
+    })
+}
+
+fn add_to_card(card: &mut Card, answer: &[u8]) {
+    for (kind, data) in attributes(answer) {
+        match kind {
+            attribute::MAX_SCAN_SSIDS => card.max_ssids = data.first().copied().unwrap_or(0).into(),
+            attribute::CIPHER_SUITES => card.abilities.ciphers = data.chunks_exact(4).filter_map(number).collect(),
+            attribute::SUPPORTED_COMMANDS => card.commands = attributes(data).filter_map(|(_, command)| number(command)).collect(),
+            attribute::FEATURE_FLAGS => card.abilities.sae = number(data).is_some_and(|flags| flags & FEATURE_SAE != 0),
+            _ => {}
+        }
+    }
+}
+
+fn bss(data: &[u8]) -> Option<Bss> {
+    let beacon = get(data, 11);
+    let elements = get(data, 6).or(beacon)?.to_vec();
+    let named = |elements: &[u8]| ie::find(elements, ie::SSID).is_some_and(|ssid| ssid.iter().any(|byte| *byte != 0));
+    let signal = match (get(data, 7).and_then(number), get(data, 8)) {
+        // Hundredths of a dBm, with a sign.
+        (Some(signal), _) => signal as i32 / 100,
+        // From 0 to 100.
+        (None, Some([signal, ..])) => i32::from(*signal) / 2 - 100,
+        _ => -100,
+    };
+    Some(Bss {
+        bssid: get(data, 1)?.try_into().ok()?,
+        ssid: ie::find(&elements, ie::SSID).filter(|_| named(&elements)).unwrap_or_default().to_vec(),
+        frequency: get_u32(data, 2)?,
+        signal,
+        capability: get_u16(data, 5).unwrap_or(0),
+        hidden: beacon.is_some_and(|beacon| !named(beacon)),
+        elements,
+        age_ms: get_u32(data, 10).unwrap_or(0),
+    })
+}
+
+fn quality(data: &[u8]) -> LinkQuality {
+    let signal = get(data, 13).or_else(|| get(data, 7)).and_then(<[u8]>::first).map(|signal| i32::from(*signal as i8));
+    let rate = get(data, 8).and_then(|rate| get_u32(rate, 5).or_else(|| get_u16(rate, 1).map(u32::from)));
+    LinkQuality { signal, rate }
+}
+
+/// The channel's number and its band for a frequency in MHz.
+pub fn channel(frequency: u32) -> (u32, &'static str) {
+    match frequency {
+        2484 => (14, "2.4 GHz"),
+        2407..=2483 => ((frequency - 2407) / 5, "2.4 GHz"),
+        5000..=5924 => ((frequency - 5000) / 5, "5 GHz"),
+        5935 => (2, "6 GHz"),
+        5925..=7125 => ((frequency - 5950) / 5, "6 GHz"),
+        _ => (0, "other"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channels_of_all_bands() {
+        for (frequency, expected) in [(2412, (1, "2.4 GHz")), (2484, (14, "2.4 GHz")), (5180, (36, "5 GHz")), (5955, (1, "6 GHz")), (900, (0, "other"))] {
+            assert_eq!(channel(frequency), expected);
+        }
+    }
+
+    fn found(beacon: &[u8], probe: Option<&[u8]>) -> Bss {
+        let data = Attributes::new()
+            .bytes(1, &[2, 0, 0, 0, 1, 0])
+            .u32(2, 2412)
+            .u16(5, 0x11)
+            .maybe(probe, |all, probe| all.bytes(6, probe))
+            .bytes(7, &(-4250i32).to_ne_bytes())
+            .bytes(11, beacon);
+        bss(data.as_slice()).unwrap()
+    }
+
+    #[test]
+    fn an_access_point_from_the_scan() {
+        let bss = found(&[0, 2, b'h', b'i'], None);
+        assert_eq!((bss.ssid.as_slice(), bss.signal, bss.frequency, bss.hidden), (&b"hi"[..], -42, 2412, false));
+        for hidden in [&[0, 0][..], &[0, 2, 0, 0]] {
+            let bss = found(hidden, None);
+            assert_eq!((bss.ssid.len(), bss.hidden), (0, true));
+            let bss = found(hidden, Some(&[0, 2, b'h', b'i']));
+            assert_eq!((bss.ssid.as_slice(), bss.hidden), (&b"hi"[..], true));
+        }
+    }
+
+    #[test]
+    fn the_quality_of_a_link() {
+        let data = Attributes::new().u8(7, -40i8 as u8).nested(8, Attributes::new().u16(1, 540).u32(5, 8667));
+        assert_eq!(quality(data.as_slice()), LinkQuality { signal: Some(-40), rate: Some(8667) });
+        assert_eq!(quality(&[]), LinkQuality::default());
+    }
+
+    #[test]
+    fn the_fields_of_a_frame() {
+        let mut event = Event { frame: (0..32).collect(), ..Event::default() };
+        assert_eq!(event.field(0), Some(0x1918));
+        assert_eq!(event.address(1), Some([10, 11, 12, 13, 14, 15]));
+        event.frame.truncate(25);
+        assert_eq!(event.field(0), None);
+    }
+}

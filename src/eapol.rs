@@ -1,0 +1,609 @@
+//! EAPOL-Key frames and the supplicant's side of the 4-way and the group key
+//! handshake, IEEE 802.11-2020 12.7.
+
+use crate::crypto::{aes_cmac, hmac_sha1, kdf_sha256, prf_sha1, same, unwrap};
+use crate::ie::{self, elements, find_whole};
+use crate::{sys, Mac};
+use zeroize::Zeroizing;
+
+/// The Ethernet type of 802.1X.
+pub const ETHERTYPE: u16 = 0x888e;
+
+const KEY_FRAME: u8 = 3;
+const DESCRIPTOR_RSN: u8 = 2;
+/// The frame up to the key data: a header of 4 and a descriptor of 95.
+const FIXED: usize = 99;
+const MIC_AT: usize = 81;
+
+const PAIRWISE: u16 = 1 << 3;
+const INSTALL: u16 = 1 << 6;
+const ACK: u16 = 1 << 7;
+const MIC: u16 = 1 << 8;
+const SECURE: u16 = 1 << 9;
+const ERROR: u16 = 1 << 10;
+const REQUEST: u16 = 1 << 11;
+const ENCRYPTED: u16 = 1 << 12;
+
+/// The bytes of a pairwise key.
+pub fn pairwise_key_length(cipher: u32) -> Option<usize> {
+    match cipher {
+        ie::CIPHER_CCMP_128 | ie::CIPHER_GCMP_128 => Some(16),
+        ie::CIPHER_CCMP_256 | ie::CIPHER_GCMP_256 => Some(32),
+        _ => None,
+    }
+}
+
+/// The bytes of a group key. TKIP is still the group cipher where WPA and WPA2 mix.
+pub fn group_key_length(cipher: u32) -> Option<usize> {
+    if cipher == ie::CIPHER_TKIP { Some(32) } else { pairwise_key_length(cipher) }
+}
+
+/// The bytes of a key for protected group management frames.
+pub fn management_key_length(cipher: u32) -> Option<usize> {
+    match cipher {
+        ie::CIPHER_BIP_CMAC_128 | ie::CIPHER_BIP_GMAC_128 => Some(16),
+        ie::CIPHER_BIP_CMAC_256 | ie::CIPHER_BIP_GMAC_256 => Some(32),
+        _ => None,
+    }
+}
+
+/// An EAPOL-Key frame, taken apart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyFrame<'a> {
+    pub info: u16,
+    pub replay: u64,
+    pub nonce: [u8; 32],
+    pub rsc: [u8; 8],
+    pub data: &'a [u8],
+    /// The frame without what may follow it.
+    whole: &'a [u8],
+}
+
+impl<'a> KeyFrame<'a> {
+    pub fn parse(frame: &'a [u8]) -> Option<Self> {
+        if frame.len() < FIXED || frame[1] != KEY_FRAME || frame[4] != DESCRIPTOR_RSN {
+            return None;
+        }
+        let number = |at: usize| u16::from_be_bytes([frame[at], frame[at + 1]]);
+        let whole = frame.get(..4 + usize::from(number(2)))?;
+        let data = whole.get(FIXED..FIXED + usize::from(number(97)))?;
+        Some(Self {
+            info: number(5),
+            replay: u64::from_be_bytes(frame[9..17].try_into().ok()?),
+            nonce: frame[17..49].try_into().ok()?,
+            rsc: frame[65..73].try_into().ok()?,
+            data,
+            whole,
+        })
+    }
+
+    fn has(&self, bits: u16) -> bool {
+        self.info & bits == bits
+    }
+
+    fn mic_is_right(&self, akm: u32, kck: &[u8; 16]) -> bool {
+        let mut frame = self.whole.to_vec();
+        frame[MIC_AT..MIC_AT + 16].fill(0);
+        same(&integrity(akm, kck, &frame), &self.whole[MIC_AT..MIC_AT + 16])
+    }
+}
+
+/// The version of the key descriptor that goes with the AKM, 12.7.2.
+fn descriptor_version(akm: u32) -> u16 {
+    match akm {
+        ie::AKM_PSK => 2,
+        ie::AKM_PSK_SHA256 => 3,
+        _ => 0,
+    }
+}
+
+fn integrity(akm: u32, kck: &[u8; 16], frame: &[u8]) -> [u8; 16] {
+    if akm == ie::AKM_PSK {
+        hmac_sha1(kck, &[frame])[..16].try_into().expect("16 of 20 bytes")
+    } else {
+        aes_cmac(kck, frame)
+    }
+}
+
+/// A key frame with its MIC.
+#[allow(clippy::too_many_arguments)]
+fn build(akm: u32, kck: Option<&[u8; 16]>, info: u16, key_length: u16, replay: u64, nonce: &[u8; 32], rsc: &[u8; 8], data: &[u8]) -> Vec<u8> {
+    let mut frame = vec![0; FIXED];
+    // 802.1X-2001, which every access point takes.
+    frame[0] = 1;
+    frame[1] = KEY_FRAME;
+    frame[2..4].copy_from_slice(&((FIXED - 4 + data.len()) as u16).to_be_bytes());
+    frame[4] = DESCRIPTOR_RSN;
+    frame[5..7].copy_from_slice(&(info | descriptor_version(akm)).to_be_bytes());
+    frame[7..9].copy_from_slice(&key_length.to_be_bytes());
+    frame[9..17].copy_from_slice(&replay.to_be_bytes());
+    frame[17..49].copy_from_slice(nonce);
+    frame[65..73].copy_from_slice(rsc);
+    frame[97..99].copy_from_slice(&(data.len() as u16).to_be_bytes());
+    frame.extend_from_slice(data);
+    if let Some(kck) = kck {
+        let mic = integrity(akm, kck, &frame);
+        frame[MIC_AT..MIC_AT + 16].copy_from_slice(&mic);
+    }
+    frame
+}
+
+/// The pairwise transient key.
+#[derive(Clone, PartialEq, Eq)]
+struct Ptk {
+    kck: Zeroizing<[u8; 16]>,
+    kek: Zeroizing<[u8; 16]>,
+    tk: Zeroizing<Vec<u8>>,
+}
+
+fn derive(akm: u32, pmk: &[u8], authenticator: &Mac, supplicant: &Mac, anonce: &[u8; 32], snonce: &[u8; 32], length: usize) -> Ptk {
+    let mut context = Vec::with_capacity(76);
+    context.extend_from_slice(authenticator.min(supplicant));
+    context.extend_from_slice(authenticator.max(supplicant));
+    context.extend_from_slice(anonce.min(snonce));
+    context.extend_from_slice(anonce.max(snonce));
+    let label = "Pairwise key expansion";
+    let key = if akm == ie::AKM_PSK { prf_sha1(pmk, label, &context, 32 + length) } else { kdf_sha256(pmk, label, &context, 32 + length) };
+    Ptk {
+        kck: Zeroizing::new(key[..16].try_into().expect("16 bytes")),
+        kek: Zeroizing::new(key[16..32].try_into().expect("16 bytes")),
+        tk: Zeroizing::new(key[32..].to_vec()),
+    }
+}
+
+/// What the handshake wants done, in this order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// Send this frame to the access point.
+    Send(Vec<u8>),
+    InstallPairwise(Zeroizing<Vec<u8>>),
+    /// A key for group frames, or (`management`) for protected group management frames.
+    InstallGroup {
+        management: bool,
+        index: u8,
+        key: Zeroizing<Vec<u8>>,
+        /// The packet number that the access point sent last, lowest octet first.
+        sequence: [u8; 6],
+    },
+    /// The first handshake is over: the port may open.
+    Complete,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyError {
+    /// Not for us or not as the standard has it; the handshake goes on without it.
+    Ignored(&'static str),
+    /// The access point announced something else in its beacon: end the connection.
+    Downgrade,
+}
+
+/// The group keys in use: for data and for management frames.
+#[derive(Clone, PartialEq, Eq)]
+struct GroupKey {
+    management: bool,
+    index: u8,
+    key: Zeroizing<Vec<u8>>,
+}
+
+pub struct Supplicant {
+    akm: u32,
+    group: u32,
+    pairwise_length: usize,
+    management: Option<u32>,
+    pmk: Zeroizing<Vec<u8>>,
+    authenticator: Mac,
+    supplicant: Mac,
+    /// Our elements, as in the association request.
+    own_elements: Vec<u8>,
+    /// The access point's RSN and RSNX elements, as in its beacon or probe response.
+    their_rsn: Vec<u8>,
+    their_rsnx: Option<Vec<u8>>,
+    /// Our nonce of the handshake that is going on. One nonce for all of it, so a forged
+    /// first message cannot spoil it.
+    nonce: Option<[u8; 32]>,
+    /// Both nonces of the last complete handshake, for when its third message comes again.
+    last: Option<([u8; 32], [u8; 32])>,
+    ptk: Option<Ptk>,
+    keys: Vec<GroupKey>,
+    replay: Option<u64>,
+    answered: bool,
+}
+
+impl Supplicant {
+    /// `beacon`: the elements of the access point's beacon or probe response.
+    pub fn new(plan: &ie::Plan, pmk: Zeroizing<Vec<u8>>, authenticator: Mac, supplicant: Mac, beacon: &[u8]) -> Option<Self> {
+        Some(Self {
+            akm: plan.akm?,
+            group: plan.group,
+            pairwise_length: pairwise_key_length(plan.pairwise)?,
+            management: plan.management,
+            pmk,
+            authenticator,
+            supplicant,
+            own_elements: plan.elements.clone(),
+            their_rsn: find_whole(beacon, ie::RSN)?.to_vec(),
+            their_rsnx: find_whole(beacon, ie::RSNX).map(<[u8]>::to_vec),
+            nonce: None,
+            last: None,
+            ptk: None,
+            keys: Vec::new(),
+            replay: None,
+            answered: false,
+        })
+    }
+
+    /// Whether the access point has had our second message and gave no third one: then
+    /// it could not check our MIC, so the password is not its own.
+    pub fn password_doubted(&self) -> bool {
+        self.answered && self.ptk.is_none()
+    }
+
+    pub fn complete(&self) -> bool {
+        self.ptk.is_some()
+    }
+
+    pub fn receive(&mut self, frame: &[u8]) -> Result<Vec<Action>, KeyError> {
+        let frame = KeyFrame::parse(frame).ok_or(KeyError::Ignored("not an RSN key frame"))?;
+        if frame.info & 7 != descriptor_version(self.akm) {
+            return Err(KeyError::Ignored("another descriptor version"));
+        }
+        if !frame.has(ACK) || frame.info & (REQUEST | ERROR) != 0 {
+            return Err(KeyError::Ignored("not from an authenticator"));
+        }
+        if self.replay.is_some_and(|last| frame.replay <= last) {
+            return Err(KeyError::Ignored("an old replay counter"));
+        }
+        match (frame.has(PAIRWISE), frame.has(MIC)) {
+            (true, false) => Ok(self.first(&frame)),
+            (true, true) => self.third(&frame),
+            (false, true) => self.group(&frame),
+            (false, false) => Err(KeyError::Ignored("a group message without a MIC")),
+        }
+    }
+
+    fn ptk(&self, anonce: &[u8; 32], snonce: &[u8; 32]) -> Ptk {
+        derive(self.akm, &self.pmk, &self.authenticator, &self.supplicant, anonce, snonce, self.pairwise_length)
+    }
+
+    fn first(&mut self, frame: &KeyFrame) -> Vec<Action> {
+        let nonce = *self.nonce.get_or_insert_with(sys::random::<32>);
+        let ptk = self.ptk(&frame.nonce, &nonce);
+        self.answered = true;
+        // The replay counter is taken over only from frames with a MIC.
+        let secure = frame.info & SECURE;
+        vec![Action::Send(build(self.akm, Some(&ptk.kck), PAIRWISE | MIC | secure, 0, frame.replay, &nonce, &[0; 8], &self.own_elements))]
+    }
+
+    fn third(&mut self, frame: &KeyFrame) -> Result<Vec<Action>, KeyError> {
+        if !frame.has(INSTALL | SECURE | ENCRYPTED) {
+            return Err(KeyError::Ignored("a third message without its bits"));
+        }
+        let mut candidates = Vec::new();
+        candidates.extend(self.nonce.map(|snonce| (frame.nonce, snonce)));
+        candidates.extend(self.last.filter(|last| last.0 == frame.nonce));
+        let (nonces, ptk) = candidates
+            .into_iter()
+            .map(|nonces| (nonces, self.ptk(&nonces.0, &nonces.1)))
+            .find(|(_, ptk)| frame.mic_is_right(self.akm, &ptk.kck))
+            .ok_or(KeyError::Ignored("a wrong MIC"))?;
+        self.replay = Some(frame.replay);
+        let data = unwrap(&ptk.kek, frame.data).ok_or(KeyError::Ignored("key data that does not unwrap"))?;
+        let rsnx = find_whole(&data, ie::RSNX);
+        if find_whole(&data, ie::RSN) != Some(&self.their_rsn[..]) || rsnx != self.their_rsnx.as_deref() {
+            return Err(KeyError::Downgrade);
+        }
+        let keys = self.group_keys(&data, &frame.rsc)?;
+        if !keys.iter().any(|(key, _)| !key.management) {
+            return Err(KeyError::Ignored("no group key"));
+        }
+        let first_time = self.ptk.is_none();
+        let answer = build(self.akm, Some(&ptk.kck), PAIRWISE | MIC | SECURE, 0, frame.replay, &[0; 32], &[0; 8], &[]);
+        let mut actions = vec![Action::Send(answer)];
+        // A key is installed once. Again would set its packet number back.
+        if self.ptk.as_ref() != Some(&ptk) {
+            actions.push(Action::InstallPairwise(ptk.tk.clone()));
+            self.ptk = Some(ptk);
+        }
+        self.install(keys, &mut actions);
+        self.last = Some(nonces);
+        self.nonce = None;
+        if first_time {
+            actions.push(Action::Complete);
+        }
+        Ok(actions)
+    }
+
+    fn group(&mut self, frame: &KeyFrame) -> Result<Vec<Action>, KeyError> {
+        let ptk = self.ptk.clone().ok_or(KeyError::Ignored("a group message before the pairwise key"))?;
+        if !frame.has(SECURE | ENCRYPTED) {
+            return Err(KeyError::Ignored("a group message without its bits"));
+        }
+        if !frame.mic_is_right(self.akm, &ptk.kck) {
+            return Err(KeyError::Ignored("a wrong MIC"));
+        }
+        self.replay = Some(frame.replay);
+        let data = unwrap(&ptk.kek, frame.data).ok_or(KeyError::Ignored("key data that does not unwrap"))?;
+        let keys = self.group_keys(&data, &frame.rsc)?;
+        let mut actions = vec![Action::Send(build(self.akm, Some(&ptk.kck), MIC | SECURE, 0, frame.replay, &[0; 32], &[0; 8], &[]))];
+        self.install(keys, &mut actions);
+        Ok(actions)
+    }
+
+    fn install(&mut self, keys: Vec<(GroupKey, [u8; 6])>, actions: &mut Vec<Action>) {
+        for (key, sequence) in keys {
+            if self.keys.contains(&key) {
+                continue;
+            }
+            actions.push(Action::InstallGroup { management: key.management, index: key.index, key: key.key.clone(), sequence });
+            self.keys.retain(|old| (old.management, old.index) != (key.management, key.index));
+            self.keys.push(key);
+        }
+    }
+
+    /// The group keys in the key data, 12.7.2.
+    fn group_keys(&self, data: &[u8], rsc: &[u8; 8]) -> Result<Vec<(GroupKey, [u8; 6])>, KeyError> {
+        const WRONG: KeyError = KeyError::Ignored("a group key of the wrong size");
+        let mut keys = Vec::new();
+        for (number, body, _) in elements(data) {
+            if number != ie::VENDOR {
+                continue;
+            }
+            match body {
+                [0x00, 0x0f, 0xac, 1, index, _, key @ ..] => {
+                    if group_key_length(self.group) != Some(key.len()) {
+                        return Err(WRONG);
+                    }
+                    let mut key = Zeroizing::new(key.to_vec());
+                    if self.group == ie::CIPHER_TKIP {
+                        // The key has the access point's transmit MIC key first. The
+                        // kernel takes ours for transmitting first, and we only receive.
+                        let (transmit, receive) = key[16..].split_at_mut(8);
+                        transmit.swap_with_slice(receive);
+                    }
+                    let key = GroupKey { management: false, index: index & 3, key };
+                    keys.push((key, rsc[..6].try_into().expect("6 of 8 bytes")));
+                }
+                [0x00, 0x0f, 0xac, 9, low, high, rest @ ..] => {
+                    let Some(length) = self.management.and_then(management_key_length) else { continue };
+                    let index = u16::from_le_bytes([*low, *high]);
+                    if rest.len() != 6 + length || !(4..=5).contains(&index) {
+                        return Err(WRONG);
+                    }
+                    let key = GroupKey { management: true, index: index as u8, key: Zeroizing::new(rest[6..].to_vec()) };
+                    keys.push((key, rest[..6].try_into().expect("6 bytes")));
+                }
+                _ => {}
+            }
+        }
+        Ok(keys)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::{psk, wrap};
+    use crate::ie::tests::rsn_of;
+    use crate::ie::{Abilities, MFP_CAPABLE, MFP_REQUIRED};
+
+    const AP: Mac = [2, 0, 0, 0, 1, 0];
+    const STATION: Mac = [2, 0, 0, 0, 0, 0];
+
+    /// The other side of the handshake.
+    struct Authenticator {
+        akm: u32,
+        pmk: Zeroizing<Vec<u8>>,
+        beacon: Vec<u8>,
+        anonce: [u8; 32],
+        replay: u64,
+        ptk: Option<Ptk>,
+        gtk: (u8, [u8; 16]),
+        igtk: Option<(u8, [u8; 16])>,
+    }
+
+    impl Authenticator {
+        fn first(&mut self) -> Vec<u8> {
+            self.replay += 1;
+            build(self.akm, None, PAIRWISE | ACK, 16, self.replay, &self.anonce, &[0; 8], &[])
+        }
+
+        /// Take the second message; false if its MIC is wrong.
+        fn second(&mut self, frame: &[u8], elements: &[u8]) -> bool {
+            let frame = KeyFrame::parse(frame).unwrap();
+            assert_eq!(frame.replay, self.replay);
+            let ptk = derive(self.akm, &self.pmk, &AP, &STATION, &self.anonce, &frame.nonce, 16);
+            if !frame.mic_is_right(self.akm, &ptk.kck) {
+                return false;
+            }
+            assert_eq!(frame.data, elements);
+            self.ptk = Some(ptk);
+            true
+        }
+
+        fn key_data(&self) -> Vec<u8> {
+            let mut data = vec![ie::VENDOR, 22, 0x00, 0x0f, 0xac, 1, self.gtk.0, 0];
+            data.extend_from_slice(&self.gtk.1);
+            if let Some((index, key)) = self.igtk {
+                data.extend_from_slice(&[ie::VENDOR, 28, 0x00, 0x0f, 0xac, 9, index, 0, 6, 5, 4, 3, 2, 1]);
+                data.extend_from_slice(&key);
+            }
+            data
+        }
+
+        fn encrypted(&mut self, info: u16, mut data: Vec<u8>) -> Vec<u8> {
+            self.replay += 1;
+            if data.len() % 8 != 0 || data.len() < 16 {
+                data.push(ie::VENDOR);
+                data.resize(data.len().next_multiple_of(8).max(16), 0);
+            }
+            let ptk = self.ptk.as_ref().unwrap();
+            let data = wrap(&ptk.kek, &data).unwrap();
+            build(self.akm, Some(&ptk.kck), info | ACK | MIC | SECURE | ENCRYPTED, 16, self.replay, &self.anonce, &[9, 8, 7, 6, 5, 4, 0, 0], &data)
+        }
+
+        fn third(&mut self) -> Vec<u8> {
+            let mut data = self.beacon.clone();
+            data.extend_from_slice(&self.key_data());
+            self.encrypted(PAIRWISE | INSTALL, data)
+        }
+
+        fn group(&mut self) -> Vec<u8> {
+            let data = self.key_data();
+            self.encrypted(0, data)
+        }
+
+        fn accepts(&self, frame: &[u8]) -> bool {
+            let frame = KeyFrame::parse(frame).unwrap();
+            frame.replay == self.replay && frame.mic_is_right(self.akm, &self.ptk.as_ref().unwrap().kck)
+        }
+    }
+
+    fn sides(akm: u32, password: &str) -> (Authenticator, Supplicant) {
+        let capabilities = if akm == ie::AKM_PSK { 0 } else { MFP_CAPABLE | MFP_REQUIRED };
+        let mut beacon = rsn_of(&[ie::CIPHER_CCMP_128], &[akm], capabilities);
+        if akm == ie::AKM_SAE {
+            beacon.extend_from_slice(&[ie::RSNX, 1, 0x20]);
+        }
+        let card = Abilities { ciphers: vec![ie::CIPHER_CCMP_128, ie::CIPHER_BIP_CMAC_128], sae: true };
+        let plan = ie::plan(0x10, &beacon, &card, Some(password), false).unwrap();
+        let igtk = plan.management.map(|_| (4, [0x33; 16]));
+        let authenticator = Authenticator {
+            akm,
+            pmk: psk("insert_password", b"stormwifi"),
+            beacon: beacon.clone(),
+            anonce: [7; 32],
+            replay: 0,
+            ptk: None,
+            gtk: (1, [0x22; 16]),
+            igtk,
+        };
+        let supplicant = Supplicant::new(&plan, psk(password, b"stormwifi"), AP, STATION, &beacon).unwrap();
+        (authenticator, supplicant)
+    }
+
+    fn sent(actions: &[Action]) -> &[u8] {
+        match &actions[0] {
+            Action::Send(frame) => frame,
+            other => panic!("{other:?} before the answer"),
+        }
+    }
+
+    fn join(authenticator: &mut Authenticator, supplicant: &mut Supplicant) -> Vec<Action> {
+        let elements = supplicant.own_elements.clone();
+        let actions = supplicant.receive(&authenticator.first()).unwrap();
+        assert!(authenticator.second(sent(&actions), &elements));
+        let actions = supplicant.receive(&authenticator.third()).unwrap();
+        assert!(authenticator.accepts(sent(&actions)));
+        actions
+    }
+
+    #[test]
+    fn the_whole_handshake_for_each_akm() {
+        for akm in [ie::AKM_PSK, ie::AKM_PSK_SHA256, ie::AKM_SAE] {
+            let (mut authenticator, mut supplicant) = sides(akm, "insert_password");
+            assert!(!supplicant.complete() && !supplicant.password_doubted());
+            let actions = join(&mut authenticator, &mut supplicant);
+            let tk = authenticator.ptk.as_ref().unwrap().tk.clone();
+            let mut expected = vec![
+                Action::InstallPairwise(tk),
+                Action::InstallGroup { management: false, index: 1, key: Zeroizing::new(vec![0x22; 16]), sequence: [9, 8, 7, 6, 5, 4] },
+            ];
+            if akm != ie::AKM_PSK {
+                expected.push(Action::InstallGroup { management: true, index: 4, key: Zeroizing::new(vec![0x33; 16]), sequence: [6, 5, 4, 3, 2, 1] });
+            }
+            expected.push(Action::Complete);
+            assert_eq!(actions[1..], expected);
+            assert!(supplicant.complete() && !supplicant.password_doubted());
+        }
+    }
+
+    #[test]
+    fn a_wrong_password_leaves_the_second_message_unanswered() {
+        let (mut authenticator, mut supplicant) = sides(ie::AKM_PSK, "other_password");
+        let actions = supplicant.receive(&authenticator.first()).unwrap();
+        assert!(!authenticator.second(sent(&actions), &[]));
+        assert!(supplicant.password_doubted());
+    }
+
+    #[test]
+    fn a_repeated_third_message_installs_nothing_again() {
+        let (mut authenticator, mut supplicant) = sides(ie::AKM_SAE, "insert_password");
+        join(&mut authenticator, &mut supplicant);
+        let actions = supplicant.receive(&authenticator.third()).unwrap();
+        assert_eq!(actions.len(), 1);
+        assert!(authenticator.accepts(sent(&actions)));
+        // The same frame again is an old one.
+        authenticator.replay -= 1;
+        assert_eq!(supplicant.receive(&authenticator.third()), Err(KeyError::Ignored("an old replay counter")));
+    }
+
+    #[test]
+    fn a_forged_first_message_does_not_spoil_the_handshake() {
+        let (mut authenticator, mut supplicant) = sides(ie::AKM_PSK, "insert_password");
+        let elements = supplicant.own_elements.clone();
+        let actions = supplicant.receive(&authenticator.first()).unwrap();
+        assert!(authenticator.second(sent(&actions), &elements));
+        supplicant.receive(&build(ie::AKM_PSK, None, PAIRWISE | ACK, 16, u64::MAX, &[1; 32], &[0; 8], &[])).unwrap();
+        assert!(supplicant.receive(&authenticator.third()).unwrap().contains(&Action::Complete));
+    }
+
+    #[test]
+    fn new_pairwise_and_group_keys() {
+        let (mut authenticator, mut supplicant) = sides(ie::AKM_PSK, "insert_password");
+        join(&mut authenticator, &mut supplicant);
+        authenticator.gtk = (2, [0x44; 16]);
+        let actions = supplicant.receive(&authenticator.group()).unwrap();
+        assert!(authenticator.accepts(sent(&actions)));
+        assert_eq!(actions[1..], [Action::InstallGroup { management: false, index: 2, key: Zeroizing::new(vec![0x44; 16]), sequence: [9, 8, 7, 6, 5, 4] }]);
+        assert_eq!(supplicant.receive(&authenticator.group()).unwrap().len(), 1);
+        let old = authenticator.ptk.clone();
+        authenticator.anonce = [8; 32];
+        let actions = join(&mut authenticator, &mut supplicant);
+        assert!(authenticator.ptk != old);
+        assert_eq!(actions[1..], [Action::InstallPairwise(authenticator.ptk.as_ref().unwrap().tk.clone())]);
+    }
+
+    #[test]
+    fn a_beacon_that_said_something_else_ends_it() {
+        let (mut authenticator, mut supplicant) = sides(ie::AKM_PSK, "insert_password");
+        let elements = supplicant.own_elements.clone();
+        let actions = supplicant.receive(&authenticator.first()).unwrap();
+        assert!(authenticator.second(sent(&actions), &elements));
+        authenticator.beacon = rsn_of(&[ie::CIPHER_CCMP_128], &[ie::AKM_PSK, ie::AKM_SAE], 0);
+        assert_eq!(supplicant.receive(&authenticator.third()), Err(KeyError::Downgrade));
+        assert!(!supplicant.complete());
+    }
+
+    #[test]
+    fn frames_that_are_cut_or_changed_are_ignored() {
+        let (mut authenticator, mut supplicant) = sides(ie::AKM_PSK, "insert_password");
+        let elements = supplicant.own_elements.clone();
+        let first = authenticator.first();
+        for length in 0..first.len() {
+            assert!(supplicant.receive(&first[..length]).is_err());
+        }
+        let actions = supplicant.receive(&first).unwrap();
+        assert!(authenticator.second(sent(&actions), &elements));
+        let third = authenticator.third();
+        for at in [9, 20, 70, MIC_AT, FIXED, third.len() - 1] {
+            let mut changed = third.clone();
+            changed[at] ^= 0x80;
+            assert!(supplicant.receive(&changed).is_err(), "octet {at}");
+        }
+        // A key frame may have padding of Ethernet after it.
+        let mut padded = third;
+        padded.extend_from_slice(&[0; 7]);
+        assert!(supplicant.receive(&padded).unwrap().contains(&Action::Complete));
+        assert_eq!(supplicant.receive(&authenticator.group()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_mic_keys_of_tkip_change_places() {
+        let (_, mut supplicant) = sides(ie::AKM_PSK, "insert_password");
+        supplicant.group = ie::CIPHER_TKIP;
+        let mut data = vec![ie::VENDOR, 38, 0x00, 0x0f, 0xac, 1, 1, 0];
+        data.extend_from_slice(&[[1; 16].as_slice(), &[2; 8], &[3; 8]].concat());
+        let keys = supplicant.group_keys(&data, &[0; 8]).unwrap();
+        assert_eq!(keys[0].0.key.to_vec(), [[1; 16].as_slice(), &[3; 8], &[2; 8]].concat());
+    }
+}
