@@ -107,6 +107,8 @@ fn main() {
         eprintln!("this is the first program of the test guest and runs nowhere else");
         std::process::exit(2);
     }
+    // The kernel gives none, and Fedora's C library then looks in /usr/bin only.
+    std::env::set_var("PATH", "/bin");
     let result = prepare().and_then(|boot| {
         println!("GUEST: boot {boot}");
         let passed = if boot == 1 { checks::first_boot() } else { checks::second_boot() }?;

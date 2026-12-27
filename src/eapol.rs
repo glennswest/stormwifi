@@ -432,7 +432,7 @@ mod tests {
 
         fn encrypted(&mut self, info: u16, mut data: Vec<u8>) -> Vec<u8> {
             self.replay += 1;
-            if data.len() % 8 != 0 || data.len() < 16 {
+            if !data.len().is_multiple_of(8) || data.len() < 16 {
                 data.push(ie::VENDOR);
                 data.resize(data.len().next_multiple_of(8).max(16), 0);
             }

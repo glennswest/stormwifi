@@ -28,6 +28,8 @@ struct Lab {
     points: Vec<AccessPoint>,
     daemon: Option<Child>,
     counts: [u32; 3],
+    /// The last check did.
+    failed: bool,
 }
 
 fn daemon(options: &[&str]) -> Result<Child> {
@@ -134,7 +136,7 @@ impl Lab {
         interfaces.sort_by(|one, other| one.name.cmp(&other.name));
         ensure(interfaces.len() == 4 && interfaces[0].name == "wlan0", || format!("not wlan0 to wlan3: {interfaces:?}"))?;
         let points = interfaces[1..].iter().map(|interface| AccessPoint::new(&mut wifi, interface)).collect::<Result<_>>()?;
-        Ok(Self { points, daemon: None, counts: [0; 3] })
+        Ok(Self { points, daemon: None, counts: [0; 3], failed: false })
     }
 
     fn start_daemon(&mut self, options: &[&str]) -> Result<()> {
@@ -161,6 +163,7 @@ impl Lab {
         let result = check(self);
         let (at, word) = if result.is_ok() { (0, "pass") } else { (1, "fail") };
         self.counts[at] += 1;
+        self.failed = result.is_err();
         if result.is_err() {
             for point in &self.points {
                 println!("--- hostapd on {}\n{}", point.interface, point.log());
@@ -209,6 +212,8 @@ fn scan(lab: &mut Lab) -> Result<()> {
     lab.points[0].start("lab-wpa2", WPA2)?;
     lab.points[1].start("lab-wpa3", &format!("{WPA3}\nchannel=6"))?;
     lab.points[2].start("lab-open", "channel=11")?;
+    // The daemon's own first scan may have begun before they were there.
+    until("the end of the first scan", 20, |status| !status.scanning)?;
     let text = cli(&["--json", "list"], "")?;
     let networks: Networks = serde_json::from_str(&text).at(&text)?;
     let mut found: Vec<_> = networks.networks.iter().map(|network| (network.name.ssid.as_str(), network.security, network.channel, network.signal_dbm)).collect();
@@ -473,9 +478,12 @@ pub fn first_boot() -> Result<bool> {
         ("nothing-left-running", |lab| ensure(lab.daemon.is_none(), || "the daemon still runs".into())),
     ];
     for (name, check) in checks {
-        // One that failed may have left networks or a dead daemon.
-        if !matches!(name, "nothing-left-running" | "priority") && (lab.daemon.is_none() || forget_all().is_err()) {
-            lab.start_daemon(&[])?;
+        // One that failed may have left networks, a dead daemon or one with other options.
+        if lab.failed && name != "nothing-left-running" {
+            if let Err(error) = lab.start_daemon(&[]) {
+                println!("{error}");
+                lab.start_daemon(&[])?;
+            }
             forget_all()?;
         }
         lab.check(name, check);
