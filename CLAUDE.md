@@ -27,4 +27,4 @@ Steps of #1:
 - [ ] the same disk on skboot1, the pve boot machine: after stormcentral#2541
 - [ ] the Surface Go: needs its Wi-Fi driver and the owner's hands
 
-Gaps left out of #1: #5 (WPA3 on full-MAC drivers), #6 (802.11r), #7 (Enhanced Open). Open beside it: #9 (RUSTSEC-2026-0387, p256 0.14), #10 (Transition Disable KDE).
+Gaps left out of #1: #5 (WPA3 on full-MAC drivers), #6 (802.11r), #7 (Enhanced Open), #17 (message 4 sent again). Open beside it: #9 (RUSTSEC-2026-0387, p256 0.14), #10 (Transition Disable KDE), #18 (old names of an access point).

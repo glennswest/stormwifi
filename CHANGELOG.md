@@ -4,7 +4,7 @@
 
 ### 2026-12-28
 - **fix:** when a reply in the 4-way or the group key handshake is lost and the access point repeats its message with the same replay counter, the reply goes out again; the keys stay as they are (#14).
-- **fix:** an access point that changed its name is joined with the new one at once; before, being refused with the old name held it back with every name, and the old one was tried again after that (#16).
+- **fix:** an access point that changed its name is joined with the new one sooner: being refused with the old name no longer holds it back with every name (#16).
 
 ### 2026-12-26
 - **fix:** an access point that the card cannot join no longer hides another one of the same network, when a person asks for it, when it is joined by itself, and when changing to a stronger one (#13).
