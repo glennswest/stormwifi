@@ -167,10 +167,12 @@ impl Daemon {
         Ok(this)
     }
 
-    fn blocked(&self) -> Blocked {
+    /// What holds the interface off, or without one all Wi-Fi of the machine.
+    fn blocked(&self, station: Option<usize>) -> Blocked {
+        let radio = station.map(|at| self.stations[at].interface.wiphy);
         self.rfkill
             .as_ref()
-            .map(Rfkill::blocked)
+            .map(|rfkill| rfkill.blocked(radio))
             .unwrap_or_default()
     }
 
@@ -189,7 +191,8 @@ impl Daemon {
             }
             stays
         });
-        let blocked = self.blocked().any();
+        // The switch of a new card may have come with it.
+        self.switched(now);
         for interface in found {
             let wanted = self.settings.interfaces.is_empty()
                 || self.settings.interfaces.contains(&interface.name);
@@ -202,6 +205,10 @@ impl Daemon {
                 continue;
             }
             let name = interface.name.clone();
+            let blocked = self
+                .rfkill
+                .as_ref()
+                .is_some_and(|rfkill| rfkill.blocked(Some(interface.wiphy)).any());
             match Station::new(interface, &mut self.system, blocked, now) {
                 Ok(station) => {
                     println!("stormwifid: {name}: found");
@@ -335,8 +342,12 @@ impl Daemon {
             eprintln!("stormwifid: /dev/rfkill: {error}");
             self.rfkill = None;
         }
-        let blocked = self.blocked().any();
         for station in &mut self.stations {
+            let radio = Some(station.interface.wiphy);
+            let blocked = self
+                .rfkill
+                .as_ref()
+                .is_some_and(|rfkill| rfkill.blocked(radio).any());
             station.set_blocked(blocked, &mut self.system, now);
         }
     }
@@ -408,7 +419,7 @@ impl Daemon {
             .iter()
             .map(|station| station.interface.name.clone())
             .collect();
-        status.blocked = self.blocked();
+        status.blocked = self.blocked(station);
         if station.is_none() && status.blocked.any() {
             // Some machines take the card away with the switch.
             status.state = State::Blocked;
@@ -507,7 +518,7 @@ impl Daemon {
                     Failure::new(ErrorCode::System, format!("/dev/rfkill: {error}"))
                 })?;
                 self.switched(now);
-                let blocked = self.blocked();
+                let blocked = self.blocked(at.filter(|_| call.interface.is_some()));
                 if on && blocked.hard {
                     return Err(Failure::new(
                         ErrorCode::Blocked,

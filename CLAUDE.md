@@ -15,6 +15,7 @@ wpa_supplicant or iwd code. hostapd is used as a binary, in tests only, as the a
 | #14 review finding in the handshake: a repeated key message gets its reply again | done when closed: build and test guest |
 | #16 an access point that changed its name (guest check `many-hidden`) | done when closed: test guest |
 | #11 the group key checked for the 64-digit PSK and hidden networks | done when closed: test guest |
+| #15 review finding in the radio switches: each interface follows its own | done when closed: build and test guest |
 | #2 packaging for Lite and stormdesk | after #1 |
 
 Steps of #1:

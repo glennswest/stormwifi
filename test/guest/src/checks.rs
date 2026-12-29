@@ -31,6 +31,7 @@ struct Lab {
     wifi: Wifi,
     /// The interface of the daemon.
     station: u32,
+    phy: u32,
     points: Vec<AccessPoint>,
     daemon: Option<Child>,
     counts: [u32; 3],
@@ -206,6 +207,7 @@ impl Lab {
             .collect::<Result<_>>()?;
         Ok(Self {
             station: interfaces[0].index,
+            phy: interfaces[0].wiphy,
             wifi,
             points,
             daemon: None,
@@ -625,6 +627,52 @@ fn switches(lab: &mut Lab) -> Result<()> {
     forget_all()
 }
 
+/// Switch one radio off or on, and leave the others.
+fn switch(phy: u32, off: bool) -> Result<()> {
+    let name = format!("phy{phy}");
+    for entry in fs::read_dir("/sys/class/rfkill").at("the switches")? {
+        let path = entry.at("the switches")?.path();
+        let its = fs::read_to_string(path.join("name")).at("a switch")?;
+        if its.trim() == name {
+            return fs::write(path.join("soft"), if off { "1" } else { "0" }).at(&name);
+        }
+    }
+    Err(format!("{name} has no switch"))
+}
+
+/// The switch of one radio is not that of another.
+fn one_switch(lab: &mut Lab) -> Result<()> {
+    lab.join_one("lab-wpa2", WPA2, Some(AKM_PSK))?;
+    // Ours is off and three are on.
+    switch(lab.phy, true)?;
+    let status = until("our switch", 5, |status| status.state == State::Blocked)?;
+    ensure(
+        status.blocked.soft && !status.blocked.hard && status.address.is_none(),
+        || format!("{status:?}"),
+    )?;
+    expect_failure(cli(&["connect", "lab-wpa2"], ""), "switched off")?;
+    // So it is for a daemon that starts then.
+    lab.start_daemon(&[])?;
+    let status = until("our switch", 5, |status| status.state == State::Blocked)?;
+    ensure(status.blocked.soft && !status.scanning, || {
+        format!("{status:?}")
+    })?;
+    switch(lab.phy, false)?;
+    until("the connection", 30, |status| is_on(status, "lab-wpa2"))?;
+    lab.joined("lab-wpa2", Some(AKM_PSK))?;
+    // Ours is on and two are off.
+    for point in &lab.points[1..] {
+        switch(point.phy, true)?;
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    let result = lab.joined("lab-wpa2", Some(AKM_PSK));
+    for point in &lab.points[1..] {
+        switch(point.phy, false)?;
+    }
+    result?;
+    forget_all()
+}
+
 fn driver_joins(lab: &mut Lab) -> Result<()> {
     lab.start_daemon(&["--driver-joins"])?;
     lab.join_one("lab-wpa2", WPA2, Some(AKM_PSK))?;
@@ -692,7 +740,7 @@ fn priority(lab: &mut Lab) -> Result<()> {
 pub fn first_boot() -> Result<bool> {
     let mut lab = Lab::new()?;
     lab.start_daemon(&[])?;
-    let checks: [(&str, Check); 22] = [
+    let checks: [(&str, Check); 23] = [
         ("scan", scan),
         ("open", open),
         ("wpa2", wpa2),
@@ -712,6 +760,7 @@ pub fn first_boot() -> Result<bool> {
         ("roam", roam),
         ("deauthenticated", thrown_out),
         ("radio-and-disconnect", switches),
+        ("one-radio-off", one_switch),
         ("driver-joins", driver_joins),
         ("priority", priority),
         ("nothing-left-running", |lab| {
@@ -726,6 +775,7 @@ pub fn first_boot() -> Result<bool> {
                 lab.start_daemon(&[])?;
             }
             forget_all()?;
+            switch(lab.phy, false)?;
         }
         lab.check(name, check);
     }

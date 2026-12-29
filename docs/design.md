@@ -43,6 +43,9 @@ the network by itself for a while (60 seconds, then longer, up to 30 minutes).
 Any other failure to join holds back that network at that access point only, for 5 seconds,
 then longer, up to 5 minutes.
 
+Each interface follows the switch of its own radio, which `/sys/class/rfkill` tells, as the
+kernel does. Other switches count only for a radio whose own is not known.
+
 If a connection ends, it scans and joins again. The address stays for 30 seconds, for a
 connection to the same network.
 

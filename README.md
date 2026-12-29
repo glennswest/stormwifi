@@ -41,7 +41,7 @@ also go before it. A NETWORK is its name, or `hex:` and its bytes in hexadecimal
 
 ## Run
 
-`stormwifid` runs as root (it needs `CAP_NET_ADMIN`, `CAP_NET_RAW`, and `/dev/rfkill`) and
+`stormwifid` runs as root (it needs `CAP_NET_ADMIN`, `CAP_NET_RAW`, and `/dev/rfkill`, and reads `/sys/class/rfkill`) and
 stays in the foreground. It says what happens on its standard output, never a password.
 `stormwifid --help` lists the options; by default
 

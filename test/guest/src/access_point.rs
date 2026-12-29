@@ -18,7 +18,7 @@ const ATTRIBUTE_PID: u16 = 82;
 pub struct AccessPoint {
     pub interface: String,
     pub bssid: String,
-    phy: u32,
+    pub phy: u32,
     holder: u32,
     hostapd: Option<Child>,
 }

@@ -28,7 +28,7 @@ text. What the daemon sends has both.
 | `known` | | `known` | the stored networks, without their passwords |
 | `forget` | the name | `done` | removes a stored network and leaves it |
 | `change` | the name; `password`, `autoconnect`, `priority` | `done` | changes a stored network |
-| `radio` | `on` | `done` | switches all Wi-Fi radios |
+| `radio` | `on` | `done` | switches all Wi-Fi radios, also if an interface is named. `blocked` if the machine's own switch still holds that interface off, or without a name all of them |
 | `subscribe` | | `done` | from now on this connection gets the events |
 
 ## Answers
@@ -43,7 +43,7 @@ text. What the daemon sends has both.
 | Field | |
 |---|---|
 | `state` | `no_card`, `blocked`, `disconnected`, `searching`, `authenticating`, `associating`, `handshake`, `getting_address`, `connected` |
-| `blocked` | `soft`: switched off by a program, `hard`: by the machine's own switch |
+| `blocked` | what holds the radio of `interface` off: `soft`: a program, `hard`: the machine's own switch. Without an interface it is about all Wi-Fi switches together, and is set only if every one is off |
 | `autoconnect` | false after `disconnect` |
 | `scanning` | a scan is going on |
 | `interfaces`, `interface`, `mac` | all Wi-Fi interfaces, the one this is about, and its address |
