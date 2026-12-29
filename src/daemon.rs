@@ -211,7 +211,8 @@ impl Daemon {
                 .is_some_and(|rfkill| rfkill.blocked(Some(interface.wiphy)).any());
             match Station::new(interface, &mut self.system, blocked, now) {
                 Ok(station) => {
-                    println!("stormwifid: {name}: found");
+                    let off = if blocked { ", switched off" } else { "" };
+                    println!("stormwifid: {name}: found{off}");
                     self.stations.push(station);
                 }
                 Err(error) => eprintln!("stormwifid: {name}: {error}"),

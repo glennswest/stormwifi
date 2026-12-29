@@ -272,7 +272,10 @@ impl Station {
             return;
         }
         match system.route.up(self.interface.index) {
-            Err(error) if error.raw_os_error() == Some(libc::ERFKILL) => self.blocked = true,
+            Err(error) if error.raw_os_error() == Some(libc::ERFKILL) => {
+                self.log("the kernel says that Wi-Fi is switched off");
+                self.blocked = true;
+            }
             Err(error) => self.log(&format!("cannot be set up: {error}")),
             Ok(()) => {}
         }

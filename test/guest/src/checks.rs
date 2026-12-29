@@ -668,12 +668,13 @@ fn one_switch(lab: &mut Lab) -> Result<()> {
         || format!("{status:?}"),
     )?;
     expect_failure(cli(&["connect", "lab-wpa2"], ""), "switched off")?;
-    // So it is for a daemon that starts then.
+    // So it is for a daemon that starts then, from its first word on.
     lab.start_daemon(&[])?;
-    let status = until("our switch", 5, |status| status.state == State::Blocked)?;
-    ensure(status.blocked.soft && !status.scanning, || {
-        format!("{status:?}")
-    })?;
+    let status = self::status()?;
+    ensure(
+        status.state == State::Blocked && status.blocked.soft && !status.scanning,
+        || format!("{status:?}"),
+    )?;
     switch(lab.phy, false)?;
     until("the connection", 30, |status| is_on(status, "lab-wpa2"))?;
     lab.joined("lab-wpa2", Some(AKM_PSK))?;
