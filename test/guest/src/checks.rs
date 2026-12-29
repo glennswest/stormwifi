@@ -7,7 +7,7 @@ use serde_json::json;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -627,17 +627,34 @@ fn switches(lab: &mut Lab) -> Result<()> {
     forget_all()
 }
 
-/// Switch one radio off or on, and leave the others.
+/// Switch one radio off or on, and leave the others. The kernel numbers the switches of
+/// the simulated radios as the radios. /sys has no names for those in other namespaces.
 fn switch(phy: u32, off: bool) -> Result<()> {
-    let name = format!("phy{phy}");
-    for entry in fs::read_dir("/sys/class/rfkill").at("the switches")? {
-        let path = entry.at("the switches")?.path();
-        let its = fs::read_to_string(path.join("name")).at("a switch")?;
-        if its.trim() == name {
-            return fs::write(path.join("soft"), if off { "1" } else { "0" }).at(&name);
+    const WLAN: u8 = 1;
+    const CHANGE: u8 = 2;
+    let open = || {
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open("/dev/rfkill")
+            .at("/dev/rfkill")
+    };
+    let mut event = [0; 8];
+    event[..4].copy_from_slice(&phy.to_ne_bytes());
+    event[4..].copy_from_slice(&[WLAN, CHANGE, u8::from(off), 0]);
+    open()?.write_all(&event).at("a switch")?;
+    // One that opens it is told of each switch, and then there is no more to read.
+    let mut switches = open()?;
+    loop {
+        let mut told = [0; 8];
+        switches.read_exact(&mut told).at("no such switch")?;
+        if told[..4] == event[..4] {
+            return ensure(told[6] == event[6], || {
+                format!("the switch {phy} did not follow")
+            });
         }
     }
-    Err(format!("{name} has no switch"))
 }
 
 /// The switch of one radio is not that of another.
