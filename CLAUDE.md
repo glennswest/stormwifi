@@ -13,6 +13,7 @@ wpa_supplicant or iwd code. hostapd is used as a binary, in tests only, as the a
 | #1 the daemon, the supplicant, known networks, the API and the CLI | in progress: source done, test guest passes in QEMU; the pve boot waits for stormcentral#2541, then the Surface Go |
 | #13 review findings in the station: choice of the access point, hidden networks in scans | done when closed: build and test guest |
 | #14 review finding in the handshake: a repeated key message gets its reply again | done when closed: build and test guest |
+| #16 an access point that changed its name (guest check `many-hidden`) | done when closed: test guest |
 | #2 packaging for Lite and stormdesk | after #1 |
 
 Steps of #1:

@@ -49,6 +49,15 @@ impl<K: Eq + Hash> Penalties<K> {
     }
 }
 
+/// A network at an access point, which is what a failure to join is held against. An access
+/// point that changed its name is in the air with the old one too, for as long as the kernel
+/// remembers it, and refuses that one alone.
+pub type Place = (Mac, Vec<u8>);
+
+pub fn place(bss: &Bss) -> Place {
+    (bss.bssid, bss.ssid.clone())
+}
+
 /// The most scans of the kernel that make up one of ours.
 const MOST_PARTS: usize = 4;
 
@@ -408,5 +417,30 @@ mod tests {
         assert!(!penalties.holds(&1, now + second * 3));
         penalties.remove(&1);
         assert!(!penalties.holds(&1, now));
+    }
+
+    #[test]
+    fn a_refusal_of_the_old_name_leaves_the_new_one() {
+        let (now, second) = (Instant::now(), Duration::from_secs(1));
+        let air = [
+            bss(1, "old", Security::Wpa2, -40),
+            bss(1, "new", Security::Wpa2, -40),
+        ];
+        let stored = [
+            known("old", Security::Wpa2, 0, 2),
+            known("new", Security::Wpa2, 0, 1),
+        ];
+        let mut penalties = Penalties::default();
+        let next = |penalties: &Penalties<Place>| {
+            automatic(&stored, &air, |_, bss| penalties.holds(&place(bss), now))
+                .map(|(_, bss)| bss.clone())
+        };
+        let first = next(&penalties).unwrap();
+        assert_eq!(first.ssid, b"old");
+        penalties.add(place(&first), second, second, now);
+        let then = next(&penalties).unwrap();
+        assert_eq!(then.ssid, b"new");
+        penalties.add(place(&then), second, second, now);
+        assert!(next(&penalties).is_none());
     }
 }

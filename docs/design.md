@@ -40,6 +40,9 @@ A wrong password shows in WPA2 as an access point that repeats the first message
 handshake or ends it, and in WPA3 as a refused confirm. After it, the daemon does not try
 the network by itself for a while (60 seconds, then longer, up to 30 minutes).
 
+Any other failure to join holds back that network at that access point only, for 5 seconds,
+then longer, up to 5 minutes.
+
 If a connection ends, it scans and joins again. The address stays for 30 seconds, for a
 connection to the same network.
 

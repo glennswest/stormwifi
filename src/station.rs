@@ -8,7 +8,9 @@ use crate::nl80211::{channel, command, Bss, Card, Event, Interface, Join, Wifi};
 use crate::packet::PacketSocket;
 use crate::rtnl::{self, Route};
 use crate::sae::{Sae, SaeError, STATUS_ANTI_CLOGGING, STATUS_CHALLENGE_FAILURE};
-use crate::select::{automatic, fits, kind, networks, requested, roam, scan_parts, Penalties};
+use crate::select::{
+    automatic, fits, kind, networks, place, requested, roam, scan_parts, Penalties, Place,
+};
 use crate::store::{Known, Store};
 use crate::{crypto, mac_text, Mac};
 use std::collections::VecDeque;
@@ -172,7 +174,7 @@ pub struct Station {
     kept: Option<(Vec<u8>, Instant)>,
     /// The network of the last connection, whose address may be used again.
     addressed: Option<Vec<u8>>,
-    access_points: Penalties<Mac>,
+    access_points: Penalties<Place>,
     refused: Penalties<Vec<u8>>,
     error: Option<Failure>,
     pub changes: Changes,
@@ -633,7 +635,7 @@ impl Station {
         }
         if !self.paused {
             let held = |known: &Known, bss: &Bss| {
-                self.refused.holds(&known.ssid(), now) || self.access_points.holds(&bss.bssid, now)
+                self.refused.holds(&known.ssid(), now) || self.access_points.holds(&place(bss), now)
             };
             let card = self.abilities(system);
             let cannot =
@@ -660,7 +662,7 @@ impl Station {
             &self.results,
             &profile.known.ssid(),
             |air| profile.fits(air),
-            |bss| self.access_points.holds(&bss.bssid, now),
+            |bss| self.access_points.holds(&place(bss), now),
             |bss| agree(&card, profile, bss).is_ok(),
         )
     }
@@ -826,14 +828,14 @@ impl Station {
         if was_up && code == ErrorCode::LinkLost {
             // It worked, so the access point has a fair chance with the others.
             self.access_points.add(
-                link.bss.bssid,
+                place(&link.bss),
                 Duration::from_secs(1),
                 Duration::from_secs(60),
                 now,
             );
         } else {
             self.access_points.add(
-                link.bss.bssid,
+                place(&link.bss),
                 Duration::from_secs(5),
                 Duration::from_secs(300),
                 now,
@@ -1016,7 +1018,7 @@ impl Station {
         let card = self.abilities(system);
         self.for_request(&wanted.profile, system, now)
             .is_some_and(|bss| {
-                !self.access_points.holds(&bss.bssid, now)
+                !self.access_points.holds(&place(bss), now)
                     && agree(&card, &wanted.profile, bss).is_ok()
             })
     }
@@ -1070,7 +1072,7 @@ impl Station {
         let stored = link.profile.security.unwrap_or_else(|| kind(&link.bss));
         let card = self.abilities(system);
         let held = |bss: &Bss| {
-            self.access_points.holds(&bss.bssid, now) || agree(&card, &link.profile, bss).is_err()
+            self.access_points.holds(&place(bss), now) || agree(&card, &link.profile, bss).is_err()
         };
         if let Some(bss) = roam(
             &self.results,
@@ -1344,7 +1346,7 @@ impl Station {
         self.wanted = None;
         self.kept = None;
         self.error = None;
-        self.access_points.remove(&bssid);
+        self.access_points.remove(&(bssid, ssid.clone()));
         self.refused.remove(&ssid);
         self.scan_wait = FIRST_SCAN;
         self.roam_wait = FIRST_ROAM_SCAN;
