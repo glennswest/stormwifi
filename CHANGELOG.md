@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### 2026-12-28
+- **fix:** when a reply in the 4-way or the group key handshake is lost and the access point repeats its message with the same replay counter, the reply goes out again; the keys stay as they are (#14).
+
 ### 2026-12-26
 - **fix:** an access point that the card cannot join no longer hides another one of the same network, when a person asks for it, when it is joined by itself, and when changing to a stronger one (#13).
 - **fix:** hidden networks are asked for by name on cards that take one name in a scan, and when there are more of them than places: the scan then has more parts (#13).

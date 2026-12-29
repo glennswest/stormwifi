@@ -207,12 +207,42 @@ pub enum KeyError {
     Downgrade,
 }
 
+const OLD: KeyError = KeyError::Ignored("an old replay counter");
+
 /// The group keys in use: for data and for management frames.
 #[derive(Clone, PartialEq, Eq)]
 struct GroupKey {
     management: bool,
     index: u8,
     key: Zeroizing<Vec<u8>>,
+}
+
+/// The last message with a MIC that was taken, and what we said to it.
+struct Reply {
+    replay: u64,
+    info: u16,
+    nonce: [u8; 32],
+    data: Vec<u8>,
+    frame: Vec<u8>,
+}
+
+impl Reply {
+    fn new(to: &KeyFrame, frame: Vec<u8>) -> Self {
+        Self {
+            replay: to.replay,
+            info: to.info,
+            nonce: to.nonce,
+            data: to.data.to_vec(),
+            frame,
+        }
+    }
+
+    /// Whether this is the same message once more. The packet number of the group key
+    /// may have moved on since.
+    fn is_to(&self, frame: &KeyFrame) -> bool {
+        (self.replay, self.info, &self.nonce, &self.data[..])
+            == (frame.replay, frame.info, &frame.nonce, frame.data)
+    }
 }
 
 pub struct Supplicant {
@@ -236,6 +266,8 @@ pub struct Supplicant {
     ptk: Option<Ptk>,
     keys: Vec<GroupKey>,
     replay: Option<u64>,
+    /// For when our reply is lost and the access point repeats its message.
+    reply: Option<Reply>,
     answered: bool,
 }
 
@@ -264,6 +296,7 @@ impl Supplicant {
             ptk: None,
             keys: Vec::new(),
             replay: None,
+            reply: None,
             answered: false,
         })
     }
@@ -286,8 +319,10 @@ impl Supplicant {
         if !frame.has(ACK) || frame.info & (REQUEST | ERROR) != 0 {
             return Err(KeyError::Ignored("not from an authenticator"));
         }
-        if self.replay.is_some_and(|last| frame.replay <= last) {
-            return Err(KeyError::Ignored("an old replay counter"));
+        match self.replay {
+            Some(last) if frame.replay == last => return self.again(&frame),
+            Some(last) if frame.replay < last => return Err(OLD),
+            _ => {}
         }
         match (frame.has(PAIRWISE), frame.has(MIC)) {
             (true, false) => Ok(self.first(&frame)),
@@ -295,6 +330,19 @@ impl Supplicant {
             (false, true) => self.group(&frame),
             (false, false) => Err(KeyError::Ignored("a group message without a MIC")),
         }
+    }
+
+    /// A message with the replay counter of the last one: if it is that one, our reply was
+    /// lost and goes out again. The keys are in use already and stay as they are.
+    fn again(&self, frame: &KeyFrame) -> Result<Vec<Action>, KeyError> {
+        let reply = self.reply.as_ref().filter(|reply| reply.is_to(frame));
+        let (Some(reply), Some(ptk)) = (reply, &self.ptk) else {
+            return Err(OLD);
+        };
+        if !frame.mic_is_right(self.akm, &ptk.kck) {
+            return Err(KeyError::Ignored("a wrong MIC"));
+        }
+        Ok(vec![Action::Send(reply.frame.clone())])
     }
 
     fn ptk(&self, anonce: &[u8; 32], snonce: &[u8; 32]) -> Ptk {
@@ -363,6 +411,7 @@ impl Supplicant {
             &[0; 8],
             &[],
         );
+        self.reply = Some(Reply::new(frame, answer.clone()));
         let mut actions = vec![Action::Send(answer)];
         // A key is installed once. Again would set its packet number back.
         if self.ptk.as_ref() != Some(&ptk) {
@@ -393,7 +442,7 @@ impl Supplicant {
         let data = unwrap(&ptk.kek, frame.data)
             .ok_or(KeyError::Ignored("key data that does not unwrap"))?;
         let keys = self.group_keys(&data, &frame.rsc)?;
-        let mut actions = vec![Action::Send(build(
+        let answer = build(
             self.akm,
             Some(&ptk.kck),
             MIC | SECURE,
@@ -402,7 +451,9 @@ impl Supplicant {
             &[0; 32],
             &[0; 8],
             &[],
-        ))];
+        );
+        self.reply = Some(Reply::new(frame, answer.clone()));
+        let mut actions = vec![Action::Send(answer)];
         self.install(keys, &mut actions);
         Ok(actions)
     }
@@ -686,12 +737,68 @@ mod tests {
         let actions = supplicant.receive(&authenticator.third()).unwrap();
         assert_eq!(actions.len(), 1);
         assert!(authenticator.accepts(sent(&actions)));
-        // The same frame again is an old one.
+        // One from before is an old one.
+        authenticator.replay -= 2;
+        assert_eq!(supplicant.receive(&authenticator.third()), Err(OLD));
+    }
+
+    /// The frame with another packet number of the group key, and the MIC for it.
+    fn with_rsc(authenticator: &Authenticator, frame: &[u8], rsc: u8) -> Vec<u8> {
+        let mut frame = frame.to_vec();
+        frame[65] = rsc;
+        frame[MIC_AT..MIC_AT + 16].fill(0);
+        let kck = &authenticator.ptk.as_ref().unwrap().kck;
+        let mic = integrity(authenticator.akm, kck, &frame);
+        frame[MIC_AT..MIC_AT + 16].copy_from_slice(&mic);
+        frame
+    }
+
+    #[test]
+    fn a_lost_reply_goes_out_again_and_the_keys_stay() {
+        for akm in [ie::AKM_PSK, ie::AKM_PSK_SHA256, ie::AKM_SAE] {
+            let (mut authenticator, mut supplicant) = sides(akm, "insert_password");
+            let elements = supplicant.own_elements.clone();
+            let actions = supplicant.receive(&authenticator.first()).unwrap();
+            assert!(authenticator.second(sent(&actions), &elements));
+            let third = authenticator.third();
+            authenticator.gtk = (2, [0x44; 16]);
+            let group = authenticator.group();
+            let mut older = None;
+            for message in [third, group] {
+                let actions = supplicant.receive(&message).unwrap();
+                assert!(actions.len() > 1);
+                let reply = [Action::Send(sent(&actions).to_vec())];
+                let keys = supplicant.keys.clone();
+                let ptk = supplicant.ptk.clone();
+                // The same frame, twice, and one whose packet number has moved on.
+                let moved = with_rsc(&authenticator, &message, 77);
+                for again in [&message, &message, &moved] {
+                    assert_eq!(supplicant.receive(again).unwrap(), reply);
+                }
+                // Changed anywhere, it gets no reply.
+                for at in [5, 20, 65, MIC_AT, FIXED, message.len() - 1] {
+                    let mut changed = message.clone();
+                    changed[at] ^= 0x80;
+                    assert!(supplicant.receive(&changed).is_err(), "octet {at}");
+                }
+                // Nor does the message before it.
+                if let Some(older) = older.replace(message) {
+                    assert_eq!(supplicant.receive(&older), Err(OLD));
+                }
+                assert!(supplicant.keys == keys && supplicant.ptk == ptk);
+            }
+        }
+    }
+
+    #[test]
+    fn another_message_with_the_last_counter_gets_no_reply() {
+        let (mut authenticator, mut supplicant) = sides(ie::AKM_PSK, "insert_password");
+        join(&mut authenticator, &mut supplicant);
+        // A right MIC, but a key that we do not have: a reply would say that we do.
+        authenticator.gtk = (2, [0x44; 16]);
         authenticator.replay -= 1;
-        assert_eq!(
-            supplicant.receive(&authenticator.third()),
-            Err(KeyError::Ignored("an old replay counter"))
-        );
+        assert_eq!(supplicant.receive(&authenticator.group()), Err(OLD));
+        assert_eq!(supplicant.receive(&authenticator.group()).unwrap().len(), 2);
     }
 
     #[test]

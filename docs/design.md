@@ -30,7 +30,9 @@ switches, signals and clients, and for the next deadline of an interface.
    then associate. If the driver does both by itself, or `--driver-joins` is given, it has
    the kernel do it in one step. WPA3 is not possible then.
 3. The 4-way handshake runs over a packet socket, and the keys go into the kernel. A key is
-   installed once, also when the access point repeats its message.
+   installed once, also when the access point repeats its message. A message that comes
+   again with the same replay counter and a right MIC gets the same reply once more; an
+   older or a changed one gets none.
 4. The DHCP client runs. It runs again for each renewal.
 5. The network is stored, if it is new or its password was given.
 
