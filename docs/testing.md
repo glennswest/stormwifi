@@ -26,4 +26,11 @@ stormcentral testhost boot --image tmp/guest-out/stormwifi-guest.raw --timeout 1
 
 The second command boots the same disk on a pve test machine.
 
+Every join is looked at from both sides: the address, the gateway, the name server, the key
+management that hostapd saw, bytes there and back (the pairwise key), and a broadcast of the
+access point (the group key). That is also so for the 64-digit PSK and for hidden networks,
+asked for or joined by themselves. For these two the guest then puts a wrong group key into
+the kernel and expects that the broadcast is no longer heard, so the check is known to fail
+when the key is wrong.
+
 The radios are simulated: neither says anything about a real card, its driver or its firmware.

@@ -13,7 +13,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use stormwifi::api::{Answer, ErrorCode, KnownNetwork, Networks, Request, State, Status, SOCKET};
 use stormwifi::client::Client;
-use stormwifi::ie::Security;
+use stormwifi::ie::{Security, CIPHER_CCMP_128};
 use stormwifi::nl80211::Wifi;
 
 const PASSWORD: &str = "insert_password";
@@ -28,6 +28,9 @@ const AKM_SAE: &str = "00-0f-ac-8";
 type Check = fn(&mut Lab) -> Result<()>;
 
 struct Lab {
+    wifi: Wifi,
+    /// The interface of the daemon.
+    station: u32,
     points: Vec<AccessPoint>,
     daemon: Option<Child>,
     counts: [u32; 3],
@@ -120,12 +123,14 @@ fn join(ssid: &str, password: &str) -> Result<String> {
     cli(&["connect", ssid, "--password-stdin"], password)
 }
 
-/// Send bytes through the access point and back, and hear its broadcast.
+/// Send bytes through the access point and back, and hear its broadcast: the one goes with
+/// the pairwise key, the other with the group key.
 fn traffic(point: &AccessPoint) -> Result<()> {
-    let voice = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, BROADCAST_PORT)).at("a UDP socket")?;
-    voice
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .at("a timeout")?;
+    echo(point)?;
+    broadcast(point)
+}
+
+fn echo(point: &AccessPoint) -> Result<()> {
     let mut stream = TcpStream::connect_timeout(
         &SocketAddr::from((GATEWAY, ECHO_PORT)),
         Duration::from_secs(20),
@@ -151,6 +156,15 @@ fn traffic(point: &AccessPoint) -> Result<()> {
             return Err("the echo changed the bytes".into());
         }
     }
+    Ok(())
+}
+
+/// The access point says its name once a second.
+fn broadcast(point: &AccessPoint) -> Result<()> {
+    let voice = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, BROADCAST_PORT)).at("a UDP socket")?;
+    voice
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .at("a timeout")?;
     let mut buffer = [0; 64];
     let (count, _) = voice
         .recv_from(&mut buffer)
@@ -191,6 +205,8 @@ impl Lab {
             .map(|interface| AccessPoint::new(&mut wifi, interface))
             .collect::<Result<_>>()?;
         Ok(Self {
+            station: interfaces[0].index,
+            wifi,
             points,
             daemon: None,
             counts: [0; 3],
@@ -265,6 +281,11 @@ impl Lab {
         } else {
             cli(&["connect", ssid], "")?
         };
+        self.joined(ssid, akm)
+    }
+
+    /// Look at the connection to the first access point from both sides.
+    fn joined(&self, ssid: &str, akm: Option<&str>) -> Result<()> {
         let status = status()?;
         ensure(is_on(&status, ssid), || format!("{status:?}"))?;
         ensure(
@@ -279,6 +300,30 @@ impl Lab {
             self.points[0].expect_station(akm)?;
         }
         traffic(&self.points[0])
+    }
+
+    /// With a wrong group key in the kernel the broadcast is not heard, and all else goes
+    /// on: so a broadcast that is heard says that the daemon installed the right one. The
+    /// connection is of no use after this.
+    fn needs_the_group_key(&mut self) -> Result<()> {
+        // hostapd has its group key at one of these.
+        for index in [1, 2] {
+            self.wifi
+                .install_key(
+                    self.station,
+                    None,
+                    index,
+                    CIPHER_CCMP_128,
+                    &[0x5a; 16],
+                    Some(&[0; 6]),
+                )
+                .at("a wrong group key")?;
+        }
+        expect_failure(
+            broadcast(&self.points[0]).map(|()| "a broadcast".into()),
+            "no broadcast of the access point",
+        )?;
+        echo(&self.points[0])
     }
 }
 
@@ -380,7 +425,8 @@ fn wpa2_hexadecimal(lab: &mut Lab) -> Result<()> {
         "wpa=2\nwpa_key_mgmt=WPA-PSK\nrsn_pairwise=CCMP\nwpa_passphrase=password",
     )?;
     join("IEEE", &psk)?;
-    traffic(&lab.points[0])?;
+    lab.joined("IEEE", Some(AKM_PSK))?;
+    lab.needs_the_group_key()?;
     forget_all()
 }
 
@@ -440,13 +486,15 @@ fn hidden(lab: &mut Lab) -> Result<()> {
         &["connect", "lab-hidden", "--hidden", "--password-stdin"],
         PASSWORD,
     )?;
-    traffic(&lab.points[0])?;
+    lab.joined("lab-hidden", Some(AKM_PSK))?;
     ensure(known()?[0].hidden, || "not stored as hidden".into())?;
     // It is found again by itself, by its name.
     lab.start_daemon(&[])?;
     until("the hidden network", 30, |status| {
         is_on(status, "lab-hidden")
     })?;
+    lab.joined("lab-hidden", Some(AKM_PSK))?;
+    lab.needs_the_group_key()?;
     forget_all()
 }
 
@@ -615,6 +663,7 @@ fn many_hidden(lab: &mut Lab) -> Result<()> {
         lab.points[0].start(name, &lines)?;
         lab.start_daemon(&[])?;
         until(name, 30, |status| is_on(status, name))?;
+        lab.joined(name, Some(AKM_PSK))?;
         lab.stop_daemon()?;
     }
     lab.start_daemon(&[])?;

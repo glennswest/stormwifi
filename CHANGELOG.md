@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### 2026-12-28
+- **test:** the guest looks at joins with the 64-digit PSK and of hidden networks as at all others, also when they are joined by themselves, and shows that a wrong group key is noticed (#11).
 - **fix:** when a reply in the 4-way or the group key handshake is lost and the access point repeats its message with the same replay counter, the reply goes out again; the keys stay as they are (#14).
 - **fix:** an access point that changed its name is joined with the new one sooner: being refused with the old name no longer holds it back with every name (#16).
 
