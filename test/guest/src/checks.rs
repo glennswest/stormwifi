@@ -716,6 +716,130 @@ fn switches(lab: &mut Lab) -> Result<()> {
     forget_all()
 }
 
+/// Radios of every kind. The guest has only Wi-Fi, so that is what is seen here.
+fn airplane(lab: &mut Lab) -> Result<()> {
+    lab.join_one("lab-wpa2", WPA2, Some(AKM_PSK))?;
+    cli(&["airplane", "on"], "")?;
+    let status = until("airplane mode", 5, |status| status.state == State::Blocked)?;
+    ensure(status.airplane && status.blocked.soft, || {
+        format!("{status:?}")
+    })?;
+    // The daemon starts again and still knows.
+    lab.start_daemon(&[])?;
+    let status = self::status()?;
+    ensure(status.airplane && status.state == State::Blocked, || {
+        format!("{status:?}")
+    })?;
+    cli(&["airplane", "off"], "")?;
+    ensure(!self::status()?.airplane, || "it stays on".into())?;
+    lab.points[0].start("lab-wpa2", WPA2)?;
+    until("the connection", 30, |status| is_on(status, "lab-wpa2"))?;
+    traffic(&lab.points[0])?;
+    forget_all()
+}
+
+/// The program of the Settings page, as Settings runs it.
+struct Page {
+    child: Child,
+    views: std::sync::mpsc::Receiver<serde_json::Value>,
+    view: serde_json::Value,
+}
+
+impl Page {
+    fn open() -> Result<Self> {
+        let mut child = Command::new("/usr/share/stormsettings/pages/wifi/wifi-page")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .at("wifi-page")?;
+        let output = child.stdout.take().expect("a pipe");
+        let (send, views) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in
+                std::io::BufRead::lines(std::io::BufReader::new(output)).map_while(|line| line.ok())
+            {
+                let message = serde_json::from_str::<serde_json::Value>(&line).unwrap_or_default();
+                if send.send(message).is_err() {
+                    return;
+                }
+            }
+        });
+        let mut page = Self {
+            child,
+            views,
+            view: json!({}),
+        };
+        page.send(&json!({"start": {"settings": []}}))?;
+        page.send(&json!({"event": {"opened": {"argument": null}}}))?;
+        Ok(page)
+    }
+
+    fn send(&mut self, message: &serde_json::Value) -> Result<()> {
+        let input = self.child.stdin.as_mut().expect("a pipe");
+        writeln!(input, "{message}").at("wifi-page")
+    }
+
+    fn until(&mut self, what: &str, right: impl Fn(&serde_json::Value) -> bool) -> Result<()> {
+        let end = Instant::now() + Duration::from_secs(60);
+        while !right(&self.view) {
+            let left = end.saturating_duration_since(Instant::now());
+            let message = self
+                .views
+                .recv_timeout(left)
+                .map_err(|_| format!("the page has no {what}: {}", self.view))?;
+            if let Some(view) = message.get("view") {
+                self.view = view.clone();
+            }
+        }
+        Ok(())
+    }
+
+    fn says(&mut self, words: &str) -> Result<()> {
+        self.until(words, |view| view["status"]["text"] == words)
+    }
+
+    /// Settings closes the page.
+    fn close(mut self) -> Result<()> {
+        drop(self.child.stdin.take());
+        let status = self.child.wait().at("wifi-page")?;
+        ensure(status.success(), || format!("the page ended with {status}"))
+    }
+}
+
+/// A person joins a network on the page, switches Wi-Fi off, and forgets the network.
+fn settings_page(lab: &mut Lab) -> Result<()> {
+    lab.points[0].start("lab-wpa2", WPA2)?;
+    let mut page = Page::open()?;
+    let join = format!("join {} WPA2", stormwifi::hex(b"lab-wpa2"));
+    let stored = format!("stored {}", stormwifi::hex(b"lab-wpa2"));
+    let has = |id: String| {
+        move |view: &serde_json::Value| {
+            let sections = view["sections"].as_array().into_iter().flatten();
+            let mut rows = sections.flat_map(|one| one["rows"].as_array().into_iter().flatten());
+            rows.any(|row| row["id"] == id.as_str())
+        }
+    };
+    page.until("network", has(join.clone()))?;
+    page.send(&json!({"event": {"clicked": {"id": join}}}))?;
+    page.until("dialog", |view| !view["dialog"].is_null())?;
+    page.send(&json!({"event": {"submitted": {"id": "password", "text": PASSWORD}}}))?;
+    page.says("Connected to lab-wpa2")?;
+    lab.joined("lab-wpa2", Some(AKM_PSK))?;
+    page.send(&json!({"event": {"switched": {"id": "wifi", "on": false}}}))?;
+    page.says("Wi-Fi is off")?;
+    ensure(self::status()?.state == State::Blocked, || {
+        "Wi-Fi is not off".into()
+    })?;
+    page.send(&json!({"event": {"switched": {"id": "wifi", "on": true}}}))?;
+    page.until("stored network", has(stored.clone()))?;
+    page.send(&json!({"event": {"clicked": {"id": stored}}}))?;
+    page.until("dialog", |view| !view["dialog"].is_null())?;
+    page.send(&json!({"event": {"clicked": {"id": "forget"}}}))?;
+    page.until("end of it", |view| !has(stored.clone())(view))?;
+    ensure(known()?.is_empty(), || "it is still stored".into())?;
+    page.close()
+}
+
 /// Switch one radio off or on, and leave the others. The kernel numbers the switches of
 /// the simulated radios as the radios. /sys has no names for those in other namespaces.
 fn switch(phy: u32, off: bool) -> Result<()> {
@@ -1081,7 +1205,7 @@ pub fn first_boot() -> Result<bool> {
 
 pub fn second_boot() -> Result<bool> {
     let mut lab = Lab::new()?;
-    let checks: [(&str, Check); 26] = [
+    let checks: [(&str, Check); 28] = [
         ("network-file-after-restart", network_file_again),
         ("scan", scan),
         ("open", open),
@@ -1104,6 +1228,8 @@ pub fn second_boot() -> Result<bool> {
         ("roam", roam),
         ("deauthenticated", thrown_out),
         ("radio-and-disconnect", switches),
+        ("airplane-mode", airplane),
+        ("settings-page", settings_page),
         ("one-radio-off", one_switch),
         ("driver-joins", driver_joins),
         ("priority", priority),

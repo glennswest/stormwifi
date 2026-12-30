@@ -64,8 +64,8 @@ then longer, up to 5 minutes.
 Each interface follows the switch of its own radio, which `/sys/class/rfkill` tells, as the
 kernel does. Other switches count only for a radio whose own is not known.
 
-The kernel forgets the switches with each boot. The daemon stores what the last `radio` request
-said in `/var/lib/stormwifi/radio`, with the number of the boot, and applies it at its first start
+The kernel forgets the switches with each boot. The daemon stores what the last `radio` or `airplane`
+request said in `/var/lib/stormwifi/radio`, with the number of the boot, and applies it at its first start
 after another boot. What another program switches after that stays.
 
 With `--wait-for-card` it sleeps until the kernel has a radio, as nl80211 may not be there before.

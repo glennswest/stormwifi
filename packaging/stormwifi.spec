@@ -16,7 +16,8 @@ Requires: stormshell-recoverctl
 
 %description
 stormwifid joins open, WPA2-Personal and WPA3-Personal networks over nl80211, and
-remembers them. stormwifi is its command line. Static programs in Rust.
+remembers them. stormwifi is its command line, and the Settings app gets a Wi-Fi page.
+Static programs in Rust.
 Built from commit %{COMMIT}.
 
 %install
@@ -27,6 +28,9 @@ cp -a %{STAGE}/. %{buildroot}/
 %attr(0755,root,root) /usr/bin/stormwifi
 /usr/lib/systemd/system/stormwifid.service
 /usr/lib/systemd/system/multi-user.target.wants/stormwifid.service
+%dir /usr/share/stormsettings/pages/wifi
+%attr(0755,root,root) /usr/share/stormsettings/pages/wifi/wifi-page
+/usr/share/stormsettings/pages/wifi/manifest.toml
 %dir %attr(0700,root,root) /var/lib/stormwifi
 %dir /usr/share/doc/stormwifi
 /usr/share/doc/stormwifi/*

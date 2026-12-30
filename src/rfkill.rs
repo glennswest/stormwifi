@@ -7,6 +7,7 @@ use std::io::{self, Write};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 
+const ALL: u8 = 0;
 const WLAN: u8 = 1;
 const ADD: u8 = 0;
 const DELETE: u8 = 1;
@@ -32,6 +33,8 @@ impl Blocked {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Switch {
+    /// Wi-Fi, Bluetooth and so on, as the kernel numbers them.
+    kind: u8,
     /// The number of the radio (nl80211's wiphy) that this is the switch of. None is one of
     /// the machine, or of a radio in another network namespace.
     radio: Option<u32>,
@@ -59,9 +62,6 @@ fn radio_of(switch: u32) -> Option<u32> {
 fn apply(switches: &mut Switches, event: &[u8; EVENT], radio_of: impl Fn(u32) -> Option<u32>) {
     let index = u32::from_ne_bytes([event[0], event[1], event[2], event[3]]);
     let [_, _, _, _, kind, operation, soft, hard] = *event;
-    if kind != WLAN {
-        return;
-    }
     match operation {
         ADD | CHANGE => {
             let blocked = Blocked {
@@ -72,6 +72,7 @@ fn apply(switches: &mut Switches, event: &[u8; EVENT], radio_of: impl Fn(u32) ->
                 .entry(index)
                 .and_modify(|switch| switch.blocked = blocked)
                 .or_insert_with(|| Switch {
+                    kind,
                     radio: radio_of(index),
                     blocked,
                 });
@@ -85,7 +86,10 @@ fn apply(switches: &mut Switches, event: &[u8; EVENT], radio_of: impl Fn(u32) ->
 
 /// All Wi-Fi of the machine: off only if every switch is, whatever holds each.
 fn whole(switches: &Switches) -> Blocked {
-    let mut all = switches.values().map(|switch| switch.blocked);
+    let mut all = switches
+        .values()
+        .filter(|switch| switch.kind == WLAN)
+        .map(|switch| switch.blocked);
     if all.clone().any(|blocked| !blocked.any()) {
         return Blocked::default();
     }
@@ -100,7 +104,7 @@ fn whole(switches: &Switches) -> Blocked {
 fn one(switches: &Switches, radio: u32) -> Blocked {
     switches
         .values()
-        .find(|switch| switch.radio == Some(radio))
+        .find(|switch| switch.kind == WLAN && switch.radio == Some(radio))
         .map_or_else(|| whole(switches), |switch| switch.blocked)
 }
 
@@ -144,10 +148,24 @@ impl Rfkill {
         }
     }
 
+    /// Whether every radio of the machine is off, Bluetooth and the like too.
+    pub fn all_off(&self) -> bool {
+        self.switches.values().all(|switch| switch.blocked.any())
+    }
+
     /// Switch all Wi-Fi off or on, that of cards to come too.
     pub fn block(&mut self, off: bool) -> io::Result<()> {
+        self.change_all(WLAN, off)
+    }
+
+    /// The same for radios of every kind.
+    pub fn block_every_kind(&mut self, off: bool) -> io::Result<()> {
+        self.change_all(ALL, off)
+    }
+
+    fn change_all(&mut self, kind: u8, off: bool) -> io::Result<()> {
         let mut file = fs::File::from(self.fd.try_clone()?);
-        file.write_all(&[0, 0, 0, 0, WLAN, CHANGE_ALL, u8::from(off), 0])
+        file.write_all(&[0, 0, 0, 0, kind, CHANGE_ALL, u8::from(off), 0])
     }
 }
 
@@ -184,9 +202,19 @@ mod tests {
         };
         let three = |blocked| {
             let radio = Some(13);
-            Switches::from([(3, Switch { radio, blocked })])
+            let kind = WLAN;
+            Switches::from([(
+                3,
+                Switch {
+                    kind,
+                    radio,
+                    blocked,
+                },
+            )])
         };
-        event(1, 2, ADD, 1, 1);
+        // Bluetooth is no Wi-Fi.
+        assert_eq!(whole(&event(1, 2, ADD, 1, 1)), OPEN);
+        assert!(event(1, 2, DELETE, 0, 0).is_empty());
         assert_eq!(event(3, WLAN, ADD, 1, 0), three(SOFT));
         assert_eq!(event(3, WLAN, CHANGE, 0, 1), three(HARD));
         assert!(event(3, WLAN, DELETE, 0, 0).is_empty());
@@ -197,7 +225,17 @@ mod tests {
         let switches = |list: &[(Option<u32>, Blocked)]| -> Switches {
             (0..)
                 .zip(list)
-                .map(|(index, &(radio, blocked))| (index, Switch { radio, blocked }))
+                .map(|(index, &(radio, blocked))| {
+                    let kind = WLAN;
+                    (
+                        index,
+                        Switch {
+                            kind,
+                            radio,
+                            blocked,
+                        },
+                    )
+                })
                 .collect()
         };
         // One off and one on: neither says anything of the other.

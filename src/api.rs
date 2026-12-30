@@ -32,6 +32,16 @@ impl Name {
         }
     }
 
+    /// For a person: no control characters of a stranger's network.
+    pub fn shown(&self) -> String {
+        let strange = |letter: char| letter.is_control() || letter == char::REPLACEMENT_CHARACTER;
+        if self.ssid.chars().any(strange) {
+            format!("hex:{}", self.ssid_hex)
+        } else {
+            self.ssid.clone()
+        }
+    }
+
     /// The bytes, if they are a name: 1 to 32 of them.
     pub fn bytes(&self) -> Option<Vec<u8>> {
         let bytes = if self.ssid_hex.is_empty() {
@@ -75,6 +85,8 @@ pub enum Request {
     Change(Change),
     /// Switch the Wi-Fi radios on or off.
     Radio { on: bool },
+    /// Switch radios of every kind off, or on again: Bluetooth and the like too.
+    Airplane { on: bool },
     /// Have the events from now on.
     Subscribe,
 }
@@ -208,6 +220,9 @@ impl Failure {
 pub struct Status {
     pub state: State,
     pub blocked: Blocked,
+    /// Airplane mode was asked for, and every radio is still off.
+    #[serde(default)]
+    pub airplane: bool,
     /// Whether the daemon joins stored networks by itself now. `disconnect` ends that.
     pub autoconnect: bool,
     pub scanning: bool,
@@ -387,6 +402,9 @@ mod tests {
         assert_eq!(Name::text("é").bytes(), Some(vec![0xc3, 0xa9]));
         assert_eq!(Name::of(&[0xff, 0]).bytes(), Some(vec![0xff, 0]));
         assert_eq!(Name::text("").bytes(), None);
+        assert_eq!(Name::of(b"home").shown(), "home");
+        assert_eq!(Name::of(b"a\x1b[2J").shown(), "hex:611b5b324a");
+        assert_eq!(Name::of(&[0xff]).shown(), "hex:ff");
         assert_eq!(Name::text(&"a".repeat(33)).bytes(), None);
         assert_eq!(
             Name {

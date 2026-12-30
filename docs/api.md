@@ -16,7 +16,7 @@ then, and the kernel says who is asking:
 | Who | May |
 |---|---|
 | root, the group `wheel` | everything |
-| a person who is signed in at the screen | `status`, `networks`, `scan`, `known`, `subscribe`, `disconnect`, `radio`; `connect` to a stored network by its name alone, and to a new one with all fields; `forget` and `change` for networks that they added |
+| a person who is signed in at the screen | `status`, `networks`, `scan`, `known`, `subscribe`, `disconnect`, `radio`, `airplane`; `connect` to a stored network by its name alone, and to a new one with all fields; `forget` and `change` for networks that they added |
 | everyone else | nothing |
 
 - What is not allowed gets the error `not_allowed`, with a sentence for the person. It is
@@ -56,6 +56,7 @@ text. What the daemon sends has both.
 | `forget` | the name | `done` | removes a stored network and leaves it |
 | `change` | the name; `password`, `autoconnect`, `priority` | `done` | changes a stored network |
 | `radio` | `on` | `done` | switches all Wi-Fi radios, and stores it for the next boot; also if an interface is named. `blocked` if the machine's own switch still holds that interface off, or without a name all of them |
+| `airplane` | `on` | `done` | switches radios of every kind off, Bluetooth and the like too, or all on again; stored like `radio` |
 | `subscribe` | | `done` | from now on this connection gets the events |
 
 ## Answers
@@ -71,6 +72,7 @@ text. What the daemon sends has both.
 |---|---|
 | `state` | `no_card`, `blocked`, `disconnected`, `searching`, `authenticating`, `associating`, `handshake`, `getting_address`, `connected` |
 | `blocked` | what holds the radio of `interface` off: `soft`: a program, `hard`: the machine's own switch. Without an interface it is about all Wi-Fi switches together, and is set only if every one is off |
+| `airplane` | airplane mode was asked for, and every radio is still off |
 | `autoconnect` | false after `disconnect` |
 | `scanning` | a scan is going on |
 | `interfaces`, `interface`, `mac` | all Wi-Fi interfaces, the one this is about, and its address |

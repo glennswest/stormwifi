@@ -16,8 +16,8 @@ command -v rpmbuild >/dev/null || sudo -n dnf -y -q install rpm-build
 target=x86_64-unknown-linux-gnu
 stormrt=$(deploy/stormrt.sh)
 # The unit tests once more, on the library that the programs ship with.
-cargo --config "$stormrt/config.toml" test --locked --release --package stormwifi --target "$target"
-cargo --config "$stormrt/config.toml" build --locked --release --package stormwifi --bins --target "$target"
+cargo --config "$stormrt/config.toml" test --locked --release --package stormwifi --package stormwifi-settings --target "$target"
+cargo --config "$stormrt/config.toml" build --locked --release --package stormwifi --package stormwifi-settings --bins --target "$target"
 programs=${CARGO_TARGET_DIR:-target}/$target/release
 
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
@@ -32,13 +32,18 @@ for program in stormwifid stormwifi; do
   "$stormrt/bin/stormrt-ld" check "$programs/$program"
   install -D -m 755 "$programs/$program" "$stage/usr/bin/$program"
 done
+# The page of the Settings app. Without Settings it is only a file.
+page=$stage/usr/share/stormsettings/pages/wifi
+"$stormrt/bin/stormrt-ld" check "$programs/wifi-page"
+install -D -m 755 "$programs/wifi-page" "$page/wifi-page"
+install -D -m 644 settings/manifest.toml "$page/manifest.toml"
 system=$stage/usr/lib/systemd/system
 install -D -m 644 packaging/stormwifid.service "$system/stormwifid.service"
 # Images are put together from packages alone, so the package itself says that it is started.
 mkdir -p "$system/multi-user.target.wants"
 ln -s ../stormwifid.service "$system/multi-user.target.wants/stormwifid.service"
 install -d -m 700 "$stage/var/lib/stormwifi"
-install -D -m 644 -t "$stage/usr/share/doc/stormwifi" README.md docs/api.md docs/networks.md
+install -D -m 644 -t "$stage/usr/share/doc/stormwifi" README.md docs/api.md docs/networks.md docs/settings.md
 install -D -m 644 LICENSE "$stage/usr/share/licenses/stormwifi/LICENSE"
 python3 deploy/third-party.py "$target" >"$stage/usr/share/licenses/stormwifi/third-party.txt"
 {

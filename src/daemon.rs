@@ -3,7 +3,7 @@
 use crate::access::{self, Access, Rules};
 use crate::api::{self, Answer, Call, ErrorCode, Event, Failure, Line, Request, State, Status};
 use crate::nl80211::{command, Wifi};
-use crate::radio;
+use crate::radio::{self, Choice};
 use crate::rfkill::{Blocked, Rfkill};
 use crate::rtnl::Route;
 use crate::station::{Changes, Options, Station, System};
@@ -103,6 +103,8 @@ pub struct Daemon {
     rules: Rules,
     system: System,
     rfkill: Option<Rfkill>,
+    /// The last choice was airplane mode.
+    airplane: bool,
     stations: Vec<Station>,
     listener: UnixListener,
     clients: Vec<Client>,
@@ -147,15 +149,21 @@ impl Daemon {
             store,
             options: settings.options.clone(),
         };
+        let last = radio::last(&settings.store);
+        let airplane = last.is_some_and(|(choice, _)| choice == Choice::Airplane);
         let rfkill = match Rfkill::open() {
             Ok(mut rfkill) => {
-                if let Some(on) = radio::at_start(&settings.store) {
-                    let word = if on { "on" } else { "off" };
-                    println!("stormwifid: the radios go {word}, as they were left");
-                    let done = rfkill
-                        .block(!on)
-                        .and_then(|()| rfkill.receive())
-                        .and_then(|()| radio::remember(&settings.store, on));
+                if let Some((choice, true)) = last {
+                    println!(
+                        "stormwifid: the radios were left at \"{}\", and go there",
+                        choice.word()
+                    );
+                    let done = match choice {
+                        Choice::Airplane => rfkill.block_every_kind(true),
+                        _ => rfkill.block(choice == Choice::Off),
+                    }
+                    .and_then(|()| rfkill.receive())
+                    .and_then(|()| radio::remember(&settings.store, choice));
                     if let Err(error) = done {
                         eprintln!("stormwifid: the radio switches: {error}");
                     }
@@ -179,6 +187,7 @@ impl Daemon {
             settings,
             system,
             rfkill,
+            airplane,
             stations: Vec::new(),
             listener,
             clients: Vec::new(),
@@ -460,6 +469,7 @@ impl Daemon {
             .map(|station| station.interface.name.clone())
             .collect();
         status.blocked = self.blocked(station);
+        status.airplane = self.airplane && self.rfkill.as_ref().is_some_and(Rfkill::all_off);
         if station.is_none() && status.blocked.any() {
             // Some machines take the card away with the switch.
             status.state = State::Blocked;
@@ -569,17 +579,34 @@ impl Daemon {
                 }
                 self.tell_known();
             }
-            Request::Radio { on } => {
+            Request::Radio { on } | Request::Airplane { on } => {
+                let every_kind = matches!(call.request, Request::Airplane { .. });
+                // Airplane mode switched on is the radios switched off.
+                let on = on != every_kind;
                 let rfkill = self.rfkill.as_mut().ok_or_else(|| {
                     Failure::new(ErrorCode::System, "this machine has no radio switches")
                 })?;
-                rfkill.block(!on).map_err(|error| {
+                if every_kind {
+                    rfkill.block_every_kind(!on)
+                } else {
+                    rfkill.block(!on)
+                }
+                .map_err(|error| {
                     Failure::new(ErrorCode::System, format!("/dev/rfkill: {error}"))
                 })?;
-                if let Err(error) = radio::remember(&self.settings.store, on) {
+                let choice = match (on, every_kind) {
+                    (true, _) => Choice::On,
+                    (false, true) => Choice::Airplane,
+                    (false, false) => Choice::Off,
+                };
+                self.airplane = choice == Choice::Airplane;
+                if let Err(error) = radio::remember(&self.settings.store, choice) {
                     eprintln!("stormwifid: the radio switch is not stored: {error}");
                 }
                 self.switched(now);
+                // The stations may have been off before, and then say nothing by themselves.
+                let status = self.status(at);
+                self.tell(&Event::Status(Box::new(status)));
                 let blocked = self.blocked(at.filter(|_| call.interface.is_some()));
                 if on && blocked.hard {
                     return Err(Failure::new(

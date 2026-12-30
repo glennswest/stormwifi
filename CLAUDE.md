@@ -21,7 +21,7 @@ wpa_supplicant or iwd code. hostapd is used as a binary, in tests only, as the a
 | #21 the stored-network file: documented, written by hand, joined at boot (guest checks `network-file`, `network-file-after-restart`) | done when closed: build, test guest, skboot1 |
 | #2 packaging for Lite and stormdesk | in progress, steps below |
 | #24 the Surface Go: scan, WPA2, WPA3, DHCP, restart | after #2 and stormkernel-wifi#44; needs hands on the machine |
-| #3 Wi-Fi settings page | after #2 |
+| #3 Wi-Fi settings page, airplane mode (guest checks `settings-page`, `airplane-mode`) | code written, to be built; the window of Settings waits for stormsettings#1 |
 | #4 top-bar Wi-Fi icon | after #2. What the applet slot of stormdesk (EXT-002) lacks is filed there when the build finds it |
 | #20 a firewall zone for a stored network | open |
 | #22 what the test guest cannot do | in part: it can lose frames (#17, #23) |
@@ -34,7 +34,7 @@ Steps of #2:
 - [ ] the package: static programs on stormrt, the unit for rustysd (`deploy/build-rpm.sh`)
 - [ ] the test guest runs the programs of the package, and the unit with rustysd (guest check `service`)
 - [ ] build, test guest, skboot1; then the tag that stormcos-lite pins
-- [ ] the issue on stormcos-lite: the package in its desktop image, and its `network-watch` keeps off Wi-Fi interfaces
-- [ ] an upload token of our own for forge's `appstream`: asked of the master
+- [x] the issue on stormcos-lite (stormcos-lite#103): the package in its desktop image, and its `network-watch` keeps off Wi-Fi interfaces
+- [ ] an upload token of our own for forge's `appstream`: asked of the master on 2026-12-30; `deploy/publish-rpm.sh` uses it
 
 Gaps left out of #1: #5 (WPA3 on full-MAC drivers), #6 (802.11r), #7 (Enhanced Open). Open beside it: #9 (RUSTSEC-2026-0387, p256 0.14), #10 (Transition Disable KDE), #18 (old names of an access point).

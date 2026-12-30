@@ -1,0 +1,21 @@
+[package]
+name = "stormwifi-settings"
+description = "The Wi-Fi page of the Settings app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "wifi-page"
+path = "src/main.rs"
+
+[dependencies]
+stormsettings-api = { git = "https://github.com/glennswest/stormsettings.git", rev = "09bee9b080746731230d453827aedfd1caa8efa8" }
+stormwifi = { path = ".." }
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

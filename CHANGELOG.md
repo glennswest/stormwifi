@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 ### 2026-12-30
+- **feat:** the Wi-Fi page of the Settings app, in the package: the switches, networks in reach, connect, hidden networks, the connection's details, known networks (#3).
+- **feat:** airplane mode: `airplane on|off` switches radios of every kind, `status` has `airplane`, and it is kept over a boot (#3).
+- **build:** `deploy/publish-rpm.sh` uploads the package to forge's `appstream` (#2).
 - **feat:** the package `stormwifi` for StormCOS Lite, `deploy/build-rpm.sh`: static programs without C, and `stormwifid.service`, started at boot (#2).
 - **feat:** `--wait-for-card`: the daemon sleeps until the machine has a Wi-Fi card (#2).
 - **feat:** `--administrators GROUP`: everyone can open the socket, and the daemon looks at who asks. Root and the group may do everything. A person who is signed in at the screen uses Wi-Fi, and changes or forgets only networks that they added. The new error is `not_allowed`, and `known` has `owner` (#2).

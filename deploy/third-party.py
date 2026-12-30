@@ -12,15 +12,16 @@ def main():
         check=True, stdout=subprocess.PIPE).stdout)
     packages = {package["id"]: package for package in data["packages"]}
     nodes = {node["id"]: node for node in data["resolve"]["nodes"]}
-    ours = next(key for key, package in packages.items() if package["name"] == "stormwifi")
-    wanted, found = [ours], set()
+    # The programs of the package. The test guest is not in it.
+    ours = {key for key, package in packages.items() if package["name"] in ("stormwifi", "stormwifi-settings")}
+    wanted, found = list(ours), set()
     while wanted:
         key = wanted.pop()
         if key in found:
             continue
         found.add(key)
         wanted += [dep["pkg"] for dep in nodes[key]["deps"] if any(kind["kind"] is None for kind in dep["dep_kinds"])]
-    found.discard(ours)
+    found -= ours
     for package in sorted((packages[key] for key in found), key=lambda one: (one["name"], one["version"])):
         print(f"{'=' * 78}\n{package['name']} {package['version']}: {package['license']}\n{package['repository'] or ''}\n")
         texts = [path for path in sorted(Path(package["manifest_path"]).parent.iterdir())

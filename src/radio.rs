@@ -1,5 +1,5 @@
 //! The radio switch as a person left it. The kernel forgets it with each boot, so the last
-//! `radio` request is in a file beside the networks. It is applied once after a boot: what
+//! `radio` or `airplane` request is in a file beside the networks. It is applied once after a boot: what
 //! another program switches later stays as it is, also when the daemon starts again.
 
 use std::fs;
@@ -15,29 +15,47 @@ fn boot() -> String {
         .unwrap_or_default()
 }
 
-/// Whether to switch the radios on or off, if the file is from another boot.
-fn wanted(text: &str, boot: &str) -> Option<bool> {
-    let mut words = text.split_whitespace();
-    let on = match words.next()? {
-        "on" => true,
-        "off" => false,
-        _ => return None,
-    };
-    // Without a number of this boot nobody knows, and the choice of the person counts.
-    (boot.is_empty() || words.next() != Some(boot)).then_some(on)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Choice {
+    /// Wi-Fi is on.
+    On,
+    /// Wi-Fi is off.
+    Off,
+    /// Radios of every kind are off.
+    Airplane,
 }
 
-pub fn remember(directory: &Path, on: bool) -> io::Result<()> {
-    let word = if on { "on" } else { "off" };
+impl Choice {
+    const ALL: [Self; 3] = [Self::On, Self::Off, Self::Airplane];
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Off => "off",
+            Self::Airplane => "airplane",
+        }
+    }
+}
+
+/// What the file says, and whether it is from another boot.
+fn parse(text: &str, boot: &str) -> Option<(Choice, bool)> {
+    let mut words = text.split_whitespace();
+    let word = words.next()?;
+    let choice = Choice::ALL.into_iter().find(|one| one.word() == word)?;
+    // Without a number of this boot nobody knows, and the choice of the person counts.
+    Some((choice, boot.is_empty() || words.next() != Some(boot)))
+}
+
+pub fn remember(directory: &Path, choice: Choice) -> io::Result<()> {
     let temporary = directory.join("radio.new");
-    fs::write(&temporary, format!("{word} {}\n", boot()))?;
+    fs::write(&temporary, format!("{} {}\n", choice.word(), boot()))?;
     fs::File::open(&temporary)?.sync_all()?;
     fs::rename(temporary, directory.join(FILE))
 }
 
-/// What to do with the switches at the start of the daemon.
-pub fn at_start(directory: &Path) -> Option<bool> {
-    wanted(&fs::read_to_string(directory.join(FILE)).ok()?, &boot())
+/// The last choice, and whether the switches still have to follow it after a boot.
+pub fn last(directory: &Path) -> Option<(Choice, bool)> {
+    parse(&fs::read_to_string(directory.join(FILE)).ok()?, &boot())
 }
 
 #[cfg(test)]
@@ -46,13 +64,17 @@ mod tests {
 
     #[test]
     fn it_counts_once_after_each_boot() {
-        assert_eq!(wanted("off one\n", "two"), Some(false));
-        assert_eq!(wanted("on one\n", "two"), Some(true));
-        assert_eq!(wanted("off one\n", "one"), None);
-        assert_eq!(wanted("off \n", "one"), Some(false));
-        assert_eq!(wanted("off \n", ""), Some(false));
-        assert_eq!(wanted("", "one"), None);
-        assert_eq!(wanted("maybe one", "two"), None);
+        assert_eq!(parse("off one\n", "two"), Some((Choice::Off, true)));
+        assert_eq!(parse("on one\n", "two"), Some((Choice::On, true)));
+        assert_eq!(
+            parse("airplane one\n", "two"),
+            Some((Choice::Airplane, true))
+        );
+        assert_eq!(parse("off one\n", "one"), Some((Choice::Off, false)));
+        assert_eq!(parse("off \n", "one"), Some((Choice::Off, true)));
+        assert_eq!(parse("off \n", ""), Some((Choice::Off, true)));
+        assert_eq!(parse("", "one"), None);
+        assert_eq!(parse("maybe one", "two"), None);
     }
 
     #[test]
@@ -60,11 +82,11 @@ mod tests {
         let directory =
             std::env::temp_dir().join(format!("stormwifi-radio-{}", std::process::id()));
         fs::create_dir_all(&directory).unwrap();
-        assert_eq!(at_start(&directory), None);
-        remember(&directory, false).unwrap();
-        assert_eq!(at_start(&directory), None);
-        fs::write(directory.join(FILE), "off another-boot\n").unwrap();
-        assert_eq!(at_start(&directory), Some(false));
+        assert_eq!(last(&directory), None);
+        remember(&directory, Choice::Off).unwrap();
+        assert_eq!(last(&directory), Some((Choice::Off, false)));
+        fs::write(directory.join(FILE), "airplane another-boot\n").unwrap();
+        assert_eq!(last(&directory), Some((Choice::Airplane, true)));
         fs::remove_dir_all(&directory).unwrap();
     }
 }

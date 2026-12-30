@@ -167,7 +167,12 @@ mod tests {
         });
         let (new, own) = (None, Some(Some(1000)));
         let (anothers, the_machines) = (Some(Some(1001)), Some(None));
-        for request in [Request::Status, Request::Scan, Request::Radio { on: false }] {
+        for request in [
+            Request::Status,
+            Request::Scan,
+            Request::Radio { on: false },
+            Request::Airplane { on: true },
+        ] {
             assert!(may(&request, None));
         }
         for request in [secret, change, Request::Forget(name)] {

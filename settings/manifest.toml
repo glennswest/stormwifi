@@ -1,0 +1,15 @@
+# The Wi-Fi page of the Settings app (docs/settings.md).
+id = "wifi"
+title = "Wi-Fi"
+version = "0.1.0"
+api-version = "0.1"
+kind = "native"
+program = "wifi-page"
+icon = "network-wireless"
+group = "network"
+order = 10
+search = ["wireless", "wlan", "network", "internet", "password", "hidden", "airplane mode", "radio"]
+
+# The service makes it when the machine has a Wi-Fi card.
+[requires]
+paths = ["/run/stormwifi/stormwifi.sock"]

@@ -28,6 +28,7 @@ const USAGE: &str = "usage: stormwifi [--interface NAME] [--socket PATH] [--json
       --priority NUMBER        the highest is joined first
       --password-stdin         read a new password from the standard input
   radio on|off                 switch the Wi-Fi radios
+  airplane on|off              switch radios of every kind off, or on again
   monitor                      show the changes as they come
 A NETWORK is its name, or hex: and its bytes in hexadecimal.";
 
@@ -107,19 +108,6 @@ struct Command {
     json: bool,
 }
 
-/// A name for the terminal: no control characters of a stranger's network.
-fn shown(name: &Name) -> String {
-    if name
-        .ssid
-        .chars()
-        .any(|letter| letter.is_control() || letter == char::REPLACEMENT_CHARACTER)
-    {
-        format!("hex:{}", name.ssid_hex)
-    } else {
-        name.ssid.clone()
-    }
-}
-
 fn state(state: State) -> &'static str {
     match state {
         State::NoCard => "no Wi-Fi interface",
@@ -143,8 +131,9 @@ fn status_lines(status: &Status) -> String {
             Some("the machine's own switch has Wi-Fi off".into()),
         );
     }
+    add("airplane mode", status.airplane.then(|| "on".into()));
     add("interface", status.interface.clone());
-    add("network", status.network.as_ref().map(shown));
+    add("network", status.network.as_ref().map(Name::shown));
     add(
         "security",
         status.security.map(|security| security.to_string()),
@@ -191,7 +180,7 @@ fn status_lines(status: &Status) -> String {
             let network = error
                 .network
                 .as_ref()
-                .map(|name| format!("{}: ", shown(name)))
+                .map(|name| format!("{}: ", name.shown()))
                 .unwrap_or_default();
             format!("{network}{}", error.message)
         }),
@@ -221,7 +210,7 @@ fn network_lines(networks: &Networks) -> String {
         let mark = if network.connected { '*' } else { ' ' };
         let line = format!(
             "{mark} {:<32} {:<14} {:>5}% {:>7}  {}",
-            shown(&network.name),
+            network.name.shown(),
             network.security,
             network.quality,
             network.channel,
@@ -246,7 +235,7 @@ fn known_lines(known: &[KnownNetwork]) -> String {
         let automatic = if network.autoconnect { "yes" } else { "no" };
         text.push_str(&format!(
             "{mark} {:<32} {:<14} {:>8}  {automatic}\n",
-            shown(&network.name),
+            network.name.shown(),
             network.security,
             network.priority
         ));
@@ -469,13 +458,18 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Problem> {
             .ask(Request::Forget(network))
             .map(|_| ()),
         "monitor" => end(&mut arguments)?.monitor(),
-        "radio" => {
+        "radio" | "airplane" => {
             let on = match arguments.next().as_deref() {
                 Some("on") => true,
                 Some("off") => false,
-                _ => return Err(usage("radio wants on or off")),
+                _ => return Err(usage(format!("{action} wants on or off"))),
             };
-            end(&mut arguments)?.ask(Request::Radio { on }).map(|_| ())
+            let request = if action == "radio" {
+                Request::Radio { on }
+            } else {
+                Request::Airplane { on }
+            };
+            end(&mut arguments)?.ask(request).map(|_| ())
         }
         "connect" => {
             let mut request = Connect {

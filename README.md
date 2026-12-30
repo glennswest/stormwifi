@@ -61,7 +61,8 @@ for a stronger access point of the same network and moves there.
 
 ## How it ships
 
-As the package `stormwifi` for StormCOS Lite: both programs, static and without C (linked with
+As the package `stormwifi` for StormCOS Lite, with a Wi-Fi page for the Settings app
+([docs/settings.md](docs/settings.md)): the programs, static and without C (linked with
 [stormrt](https://github.com/glennswest/stormrt)), and `stormwifid.service`, which is started at
 boot. The service sleeps until the machine has a Wi-Fi card, whenever that comes. Everyone can
 open its socket, and [docs/api.md](docs/api.md#who-may-do-what) says who may do what.
