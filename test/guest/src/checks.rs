@@ -1,6 +1,7 @@
 //! The checks themselves, one after the other on the same radios.
 
 use crate::access_point::AccessPoint;
+use crate::air::Air;
 use crate::serve::{BROADCAST_PORT, ECHO_PORT, GATEWAY, STATION};
 use crate::{Context, Result};
 use serde_json::json;
@@ -15,6 +16,7 @@ use stormwifi::api::{Answer, ErrorCode, KnownNetwork, Networks, Request, State, 
 use stormwifi::client::Client;
 use stormwifi::ie::{Security, CIPHER_CCMP_128};
 use stormwifi::nl80211::Wifi;
+use stormwifi::Mac;
 
 const PASSWORD: &str = "insert_password";
 const OTHER: &str = "other_password";
@@ -32,6 +34,8 @@ struct Lab {
     /// The interface of the daemon.
     station: u32,
     phy: u32,
+    /// The addresses of all radios, the daemon's first.
+    radios: Vec<Mac>,
     points: Vec<AccessPoint>,
     daemon: Option<Child>,
     counts: [u32; 3],
@@ -208,6 +212,7 @@ impl Lab {
         Ok(Self {
             station: interfaces[0].index,
             phy: interfaces[0].wiphy,
+            radios: interfaces.iter().map(|interface| interface.mac).collect(),
             wifi,
             points,
             daemon: None,
@@ -500,6 +505,34 @@ fn hidden(lab: &mut Lab) -> Result<()> {
     forget_all()
 }
 
+/// The fourth message of the first handshake does not arrive, and the access point asks for
+/// it again. It cannot read an encrypted one, and gets one that it can.
+fn lost_fourth(lab: &mut Lab) -> Result<()> {
+    for (ssid, lines, akm) in [("lab-wpa2", WPA2, AKM_PSK), ("lab-wpa3", WPA3, AKM_SAE)] {
+        lab.points[0].start(ssid, lines)?;
+        let air = Air::losing_fourths(lab.station, &lab.radios)?;
+        let result = join(ssid, PASSWORD);
+        let seen = air.end()?;
+        println!("{ssid}: {seen:?}");
+        result?;
+        // The access point asked again after the encrypted one, so it did not take that.
+        ensure(
+            seen.lost > 0 && seen.encrypted > 0 && seen.lost_after > 0 && seen.passed > 0,
+            || format!("{seen:?}"),
+        )?;
+        // And it was all one connection, not a second try.
+        let log = lab.points[0].log();
+        let count = |words: &str| log.matches(words).count();
+        ensure(
+            count("associated (aid") == 1 && count("AP-STA-CONNECTED") == 1,
+            || "not joined at the first try".into(),
+        )?;
+        lab.joined(ssid, Some(akm))?;
+        forget_all()?;
+    }
+    Ok(())
+}
+
 fn rekey(lab: &mut Lab) -> Result<()> {
     for (ssid, lines, akm) in [("lab-wpa2", WPA2, AKM_PSK), ("lab-wpa3", WPA3, AKM_SAE)] {
         lab.join_one(
@@ -758,7 +791,7 @@ fn priority(lab: &mut Lab) -> Result<()> {
 pub fn first_boot() -> Result<bool> {
     let mut lab = Lab::new()?;
     lab.start_daemon(&[])?;
-    let checks: [(&str, Check); 23] = [
+    let checks: [(&str, Check); 24] = [
         ("scan", scan),
         ("open", open),
         ("wpa2", wpa2),
@@ -773,6 +806,7 @@ pub fn first_boot() -> Result<bool> {
         ("wrong-password", wrong_password),
         ("hidden", hidden),
         ("many-hidden", many_hidden),
+        ("lost-fourth-message", lost_fourth),
         ("rekey", rekey),
         ("lease-renewal", lease),
         ("roam", roam),

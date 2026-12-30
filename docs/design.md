@@ -33,6 +33,11 @@ switches, signals and clients, and for the next deadline of an interface.
    installed once, also when the access point repeats its message. A message that comes
    again with the same replay counter and a right MIC gets the same reply once more; an
    older or a changed one gets none.
+   In the first handshake the access point installs the pairwise key only when it has our
+   fourth message. If that is lost, our key is installed and the kernel would encrypt the
+   next one, which the access point cannot read. So it goes out through nl80211 as a plain
+   frame, until the access point has gone on with a group key or a new pairwise key. A
+   driver without `CONTROL_PORT_OVER_NL80211` cannot do that and encrypts it.
 4. The DHCP client runs. It runs again for each renewal.
 5. The network is stored, if it is new or its password was given.
 

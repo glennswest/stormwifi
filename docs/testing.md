@@ -33,4 +33,12 @@ asked for or joined by themselves. For these two the guest then puts a wrong gro
 the kernel and expects that the broadcast is no longer heard, so the check is known to fail
 when the key is wrong.
 
+In `lost-fourth-message` the guest is itself the air between the radios
+(`test/guest/src/air.rs`, over the netlink interface of `mac80211_hwsim`): it gets each frame
+and passes it on or loses it. It loses the fourth message of the first handshake, then sends
+the same message as an ordinary packet, which the kernel encrypts, and passes that on. The
+access point must ask again, which shows that it could not read it. It then loses one more
+answer of the daemon and lets the next one through, and the join must succeed in the same
+association. That is done for WPA2 and for WPA3.
+
 The radios are simulated: neither says anything about a real card, its driver or its firmware.

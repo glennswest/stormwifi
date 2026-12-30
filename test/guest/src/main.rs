@@ -3,6 +3,7 @@
 //! fourth, and says on the console what works. Halfway it restarts the machine.
 
 mod access_point;
+mod air;
 mod checks;
 mod serve;
 

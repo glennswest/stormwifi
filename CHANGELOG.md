@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### 2026-12-29
+- **fix:** when the last message of the first handshake is lost, the one that goes out again is not encrypted, so that the access point, which has no key yet, can read it, and the join succeeds (#17).
+- **test:** the guest can lose chosen frames between the simulated radios, and loses that message for WPA2 and WPA3 (#17).
+
 ### 2026-12-28
 - **fix:** each Wi-Fi interface follows the switch of its own radio: one that is off is shown as `blocked` and does not scan, also when another radio or switch of the machine is on (#15).
 - **test:** the guest looks at joins with the 64-digit PSK and of hidden networks as at all others, also when they are joined by themselves, and shows that a wrong group key is noticed (#11).
