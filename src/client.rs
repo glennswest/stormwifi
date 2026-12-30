@@ -49,7 +49,16 @@ impl Client {
         };
         let mut text = serde_json::to_vec(&call)?;
         text.push(b'\n');
-        self.stream.get_mut().write_all(&text)?;
+        self.stream
+            .get_mut()
+            .write_all(&text)
+            .map_err(|error| match error.kind() {
+                // Not the reader of our output, which the command line takes for no fault.
+                io::ErrorKind::BrokenPipe => {
+                    io::Error::new(io::ErrorKind::UnexpectedEof, "the daemon ended")
+                }
+                _ => error,
+            })?;
         loop {
             match self.line()? {
                 Line::Answer { id, answer } if id == self.last => return Ok(Ok(answer)),

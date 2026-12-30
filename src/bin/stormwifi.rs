@@ -421,7 +421,13 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Problem> {
     // Everything is read before the daemon is asked, so a mistake changes nothing.
     let mut open = || {
         let client = Client::open(&socket, interface.take()).map_err(|error| {
-            io::Error::new(error.kind(), format!("{}: {error}", socket.display()))
+            let words = match error.kind() {
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
+                    "there is no Wi-Fi card, or stormwifid does not run".to_string()
+                }
+                _ => error.to_string(),
+            };
+            io::Error::new(error.kind(), format!("{}: {words}", socket.display()))
         })?;
         Ok::<_, Problem>(Command { client, json })
     };

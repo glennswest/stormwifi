@@ -4,12 +4,14 @@
 cryptography is tested with the vectors of IEEE 802.11 Annex J and the RFCs, and the
 handshakes against the other side written in the tests.
 
-`deploy/test-guest.sh` does the same and then makes the test guest, a UEFI disk with
+`deploy/test-guest.sh` does the same, makes the package with `deploy/build-rpm.sh`, which runs the
+unit tests again on stormrt, and then makes the test guest, a UEFI disk with
 
 - a Linux kernel of Fedora and its `mac80211_hwsim`, four simulated radios,
 - `hostapd` on three of them, each in a network namespace of its own with a DHCP server and
   an echo server behind it (`test/guest`),
-- `stormwifid` and `stormwifi` as they ship, on the fourth,
+- `stormwifid`, `stormwifi` and the unit out of the package, on the fourth,
+- rustysd, Lite's service manager,
 - StormCOS Lite's `dhcp`.
 
 It boots the disk in QEMU. The first program, `test/guest`, prints a JSON line for each
@@ -17,9 +19,13 @@ check. It restarts the machine twice:
 
 1. The disk is made with two networks as files in `/var/lib/stormwifi`, one with no more than
    a name and a password (`test/guest/networks`, [networks.md](networks.md)). The first boot
-   has only these. `network-file` expects that they are joined without a request, with an
+   has only these. It begins without a card: `service-without-a-card` has rustysd start the
+   unit and expects no socket. Then the radios come, and `service` expects the first network
+   joined; then it asks as four users what each may do ([api.md](api.md#who-may-do-what)), and
+   restarts and stops the service. `network-file` expects that they are joined without a request, with an
    address and traffic, and the first one again after its access point was gone.
-2. `network-file-after-restart` expects the same again, and that `forget` removes the files.
+2. The radios were left off, and `network-file-after-restart` expects that they are off again.
+   Switched on, it expects the same as before, and that `forget` removes the files.
    Then come all other checks.
 3. The third boot has to join by itself with what the second one stored.
 

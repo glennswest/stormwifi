@@ -4,7 +4,34 @@
 is one JSON object, in both directions. A line has at most 64 KiB. The types are in
 `src/api.rs`, and a Rust program can use `stormwifi::client::Client`.
 
-Who may open the socket may do everything on it: root, and the group of `--socket-group`.
+**If the socket is not there,** the machine has no Wi-Fi card, or the daemon does not run. The
+service waits for a card and makes the socket when one comes, so look for it again from time to
+time. If the card goes, the socket stays and `state` is `no_card`.
+
+## Who may do what
+
+The service of the package runs with `--administrators wheel`. Everyone can open the socket
+then, and the kernel says who is asking:
+
+| Who | May |
+|---|---|
+| root, the group `wheel` | everything |
+| a person who is signed in at the screen | `status`, `networks`, `scan`, `known`, `subscribe`, `disconnect`, `radio`; `connect` to a stored network by its name alone, and to a new one with all fields; `forget` and `change` for networks that they added |
+| everyone else | nothing |
+
+- What is not allowed gets the error `not_allowed`, with a sentence for the person. It is
+  looked up with each request.
+- `owner` in `known` is the number of the user who added the network. Without it the network is
+  the machine's: root added it, or it came as a file. A program shows "forget" and "change the
+  password" to a person whose number that is, and to administrators.
+- To give another password to a network that is not theirs, a person needs an administrator:
+  `connect` with `password`, `hidden`, `autoconnect` or `priority` would change what is stored.
+- Signed in is who has a directory of their own at `/run/user/NUMBER`. stormdesk's login makes
+  it, and removes it after the last session.
+- No answer has a password in it, for nobody.
+
+Without `--administrators`, who may open the socket may do everything on it: root, and the
+group of `--socket-group`. One user besides root has at most 16 connections.
 
 ## Requests
 
@@ -28,7 +55,7 @@ text. What the daemon sends has both.
 | `known` | | `known` | the stored networks, without their passwords |
 | `forget` | the name | `done` | removes a stored network and leaves it |
 | `change` | the name; `password`, `autoconnect`, `priority` | `done` | changes a stored network |
-| `radio` | `on` | `done` | switches all Wi-Fi radios, also if an interface is named. `blocked` if the machine's own switch still holds that interface off, or without a name all of them |
+| `radio` | `on` | `done` | switches all Wi-Fi radios, and stores it for the next boot; also if an interface is named. `blocked` if the machine's own switch still holds that interface off, or without a name all of them |
 | `subscribe` | | `done` | from now on this connection gets the events |
 
 ## Answers
@@ -58,8 +85,8 @@ text. What the daemon sends has both.
 joined), `known`, `connected`, `access_points`, and of the strongest one `bssid`,
 `signal_dbm`, `quality`, `frequency_mhz`, `channel` and `band`.
 
-`known` has the list `known`: the name, `security`, `hidden`, `autoconnect`, `priority`
-and `connected` of each.
+`known` has the list `known`: the name, `security`, `hidden`, `autoconnect`, `priority`,
+`connected` and `owner` of each.
 
 `security` is one of `open`, `wpa2`, `wpa3`, `wpa2-wpa3`, `legacy`, `enhanced-open`,
 `enterprise`, `other`.
@@ -79,6 +106,7 @@ and `connected` of each.
 | `rejected`, `timeout`, `link_lost` | the access point refused, did not answer, or is gone |
 | `no_address` | joined, but DHCP gave no address |
 | `system` | the kernel or the disk refused |
+| `not_allowed` | this user may not do that |
 
 What goes wrong while joining comes in the `error` of `status`, as the answer to `connect`
 is given before.

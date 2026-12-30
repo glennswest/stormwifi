@@ -9,6 +9,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -103,7 +104,14 @@ fn at(status: &Status, point: &AccessPoint) -> bool {
 
 /// The command line: its standard output, or what it said was wrong.
 fn cli(words: &[&str], input: &str) -> Result<String> {
+    cli_of(0, words, input)
+}
+
+/// The same, asked by this user.
+fn cli_of(user: u32, words: &[&str], input: &str) -> Result<String> {
     let mut child = Command::new("/bin/stormwifi")
+        .uid(user)
+        .gid(user)
         .args(words)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -844,6 +852,9 @@ fn expect_files() -> Result<()> {
         let entry = entry.at(STORE)?;
         let found = entry.metadata().at(STORE)?;
         let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".json") {
+            continue;
+        }
         ensure(found.mode() & 0o777 == 0o600 && found.uid() == 0, || {
             format!("{name}: mode {:o}, user {}", found.mode(), found.uid())
         })?;
@@ -878,13 +889,20 @@ fn network_file(lab: &mut Lab) -> Result<()> {
     })?;
     lab.joined("cabin", Some(AKM_SAE))?;
     expect_files()?;
+    // The next boot begins with this.
+    cli(&["radio", "off"], "")?;
     lab.stop_daemon()
 }
 
 /// The same after a restart of the machine, and then the files go with `forget`.
 fn network_file_again(lab: &mut Lab) -> Result<()> {
-    lab.points[0].start("home", WPA2)?;
+    // The kernel has all radios on after a boot, and they were left off.
     lab.start_daemon(&[])?;
+    until("the switch as it was left", 5, |status| {
+        status.state == State::Blocked && status.blocked.soft
+    })?;
+    cli(&["radio", "on"], "")?;
+    lab.points[0].start("home", WPA2)?;
     until("the network of the file", 30, |status| {
         is_on(status, "home")
     })?;
@@ -897,15 +915,166 @@ fn network_file_again(lab: &mut Lab) -> Result<()> {
     lab.joined("cabin", Some(AKM_SAE))?;
     expect_files()?;
     forget_all()?;
-    let left = fs::read_dir(STORE).at(STORE)?.count();
-    ensure(left == 0, || format!("{left} files are left"))?;
+    let left: Vec<_> = fs::read_dir(STORE)
+        .at(STORE)?
+        .flatten()
+        .map(|entry| entry.file_name())
+        .collect();
+    ensure(left == ["radio"], || format!("{left:?} are left"))?;
     lab.start_daemon(&[])?;
     ensure(known()?.is_empty(), || "a forgotten network is back".into())
 }
 
+fn systemctl(words: &[&str]) -> Result<String> {
+    let output = Command::new("/usr/bin/systemctl")
+        .args(words)
+        .output()
+        .at("systemctl")?;
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if output.status.success() {
+        Ok(text)
+    } else {
+        Err(format!(
+            "systemctl {words:?}: {text} {}",
+            String::from_utf8_lossy(&output.stderr)
+        ))
+    }
+}
+
+/// Wait until the daemon that rustysd started has its socket.
+fn socket_there() -> Result<()> {
+    let end = Instant::now() + Duration::from_secs(20);
+    while Client::open(Path::new(SOCKET), None).is_err() {
+        ensure(Instant::now() < end, || {
+            "the service has no socket".to_string()
+        })?;
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
+/// The unit of the package, started by rustysd on a machine without a card: it waits.
+fn service_without_a_card() -> Result<()> {
+    // The other three interfaces are for the access points.
+    fs::create_dir_all("/etc/sysconfig").at("/etc/sysconfig")?;
+    fs::write(
+        "/etc/sysconfig/stormwifid",
+        "OPTIONS=\"--interface wlan0\"\n",
+    )
+    .at("/etc/sysconfig/stormwifid")?;
+    Command::new("/usr/bin/rustysd")
+        .arg("--no-power-key")
+        .stdin(Stdio::null())
+        .spawn()
+        .at("rustysd")?;
+    let end = Instant::now() + Duration::from_secs(30);
+    while let Err(error) = systemctl(&["is-active", "stormwifid.service"]) {
+        ensure(Instant::now() < end, || error)?;
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    std::thread::sleep(Duration::from_secs(7));
+    ensure(!Path::new(SOCKET).exists(), || {
+        "it does not wait for a card".into()
+    })?;
+    expect_failure(cli(&["status"], ""), "there is no Wi-Fi card")?;
+    systemctl(&["is-active", "stormwifid.service"]).map(|_| ())
+}
+
+/// Then the card comes, and the network of the file is joined. After that, who may do what.
+fn service(lab: &mut Lab) -> Result<()> {
+    lab.points[0].start("home", WPA2)?;
+    let result = socket_there()
+        .and_then(|()| {
+            until("the network of the file", 40, |status| {
+                is_on(status, "home")
+            })
+        })
+        .and_then(|_| lab.joined("home", Some(AKM_PSK)))
+        .and_then(|()| who_may(lab))
+        .and_then(|()| systemctl(&["restart", "stormwifid.service"]))
+        .and_then(|_| socket_there())
+        .and_then(|()| until("the network again", 40, |status| is_on(status, "home")))
+        .and_then(|_| lab.joined("home", Some(AKM_PSK)))
+        .and_then(|()| systemctl(&["stop", "stormwifid.service"]))
+        .and_then(|_| {
+            ensure(!Path::new(SOCKET).exists(), || {
+                "the socket is still there".into()
+            })
+        });
+    let log = Command::new("/usr/bin/journalctl")
+        .args(["-u", "stormwifid.service", "--no-pager"])
+        .output()
+        .at("journalctl")?;
+    println!("{}", String::from_utf8_lossy(&log.stdout));
+    // The other checks start the daemon themselves.
+    let _ = systemctl(&["stop", "stormwifid.service"]);
+    result
+}
+
+fn who_may(lab: &mut Lab) -> Result<()> {
+    const ANN: u32 = 1000;
+    const BOB: u32 = 1001;
+    const CAROL: u32 = 1002;
+    const EVE: u32 = 1003;
+    let mode = fs::metadata(SOCKET).at(SOCKET)?.mode() & 0o777;
+    ensure(mode == 0o666, || format!("the socket has mode {mode:o}"))?;
+    expect_failure(cli_of(EVE, &["status"], ""), "signed in at the screen")?;
+    expect_failure(cli_of(EVE, &["monitor"], ""), "signed in at the screen")?;
+    // An administrator changes what is the machine's.
+    cli_of(ANN, &["set", "home", "--priority", "1"], "")?;
+    cli_of(ANN, &["set", "home", "--priority", "0"], "")?;
+    // A person at the screen uses it, and does not.
+    lab.points[1].start("bobs", WPA2)?;
+    let found = cli_of(BOB, &["list"], "")?;
+    ensure(found.contains("home") && found.contains("bobs"), || found)?;
+    let not_theirs = "the person who added this network";
+    expect_failure(
+        cli_of(BOB, &["set", "home", "--priority", "3"], ""),
+        not_theirs,
+    )?;
+    expect_failure(cli_of(BOB, &["forget", "home"], ""), not_theirs)?;
+    let secret = ["connect", "home", "--password-stdin"];
+    expect_failure(cli_of(BOB, &secret, OTHER), not_theirs)?;
+    cli_of(BOB, &["disconnect"], "")?;
+    cli_of(BOB, &["connect", "home"], "")?;
+    lab.joined("home", Some(AKM_PSK))?;
+    // One of their own.
+    cli_of(BOB, &["connect", "bobs", "--password-stdin"], PASSWORD)?;
+    let owner = known()?
+        .iter()
+        .find(|network| network.name.ssid == "bobs")
+        .and_then(|network| network.owner);
+    ensure(owner == Some(BOB), || format!("the owner is {owner:?}"))?;
+    cli_of(BOB, &["set", "bobs", "--priority", "2"], "")?;
+    expect_failure(cli_of(CAROL, &["forget", "bobs"], ""), not_theirs)?;
+    // After the last session of a person their directory is gone.
+    fs::remove_dir("/run/user/1001").at("/run/user/1001")?;
+    expect_failure(
+        cli_of(BOB, &["forget", "bobs"], ""),
+        "signed in at the screen",
+    )?;
+    fs::create_dir("/run/user/1001").at("/run/user/1001")?;
+    std::os::unix::fs::chown("/run/user/1001", Some(BOB), Some(BOB)).at("/run/user/1001")?;
+    cli_of(BOB, &["forget", "bobs"], "")?;
+    lab.points[1].stop();
+    until("the other network", 60, |status| is_on(status, "home")).map(|_| ())
+}
+
 /// The first boot of the disk, with no more than the files it was made with.
 pub fn first_boot() -> Result<bool> {
+    let start = Instant::now();
+    let waits = service_without_a_card();
+    let ms = start.elapsed().as_millis() as u64;
+    let status = if waits.is_ok() { "pass" } else { "fail" };
+    let detail = waits.err().unwrap_or_default();
+    println!(
+        "{}",
+        json!({"test": "service-without-a-card", "status": status, "ms": ms, "detail": detail})
+    );
+    crate::load_radios()?;
     let mut lab = Lab::new()?;
+    lab.counts[usize::from(status == "fail")] += 1;
+    lab.check("service", service);
     lab.check("network-file", network_file);
     Ok(lab.end())
 }

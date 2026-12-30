@@ -180,6 +180,8 @@ pub enum ErrorCode {
     NoAddress,
     /// The kernel or the disk refused.
     System,
+    /// This user may not ask that.
+    NotAllowed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -275,6 +277,9 @@ pub struct KnownNetwork {
     /// The highest is joined first.
     pub priority: i32,
     pub connected: bool,
+    /// The number of the user who added it; none if it is the machine's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<u32>,
 }
 
 /// The signal as a person sees it: -50 dBm and better is all, -100 dBm is nothing.

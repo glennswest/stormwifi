@@ -45,13 +45,14 @@ also go before it. A NETWORK is its name, or `hex:` and its bytes in hexadecimal
 stays in the foreground. It says what happens on its standard output, never a password.
 `stormwifid --help` lists the options; by default
 
-- it listens at `/run/stormwifi/stormwifi.sock`, for root only; `--socket-group` lets a group in,
+- it listens at `/run/stormwifi/stormwifi.sock`, for root only; `--socket-group` lets a group in, and
+  `--administrators` everyone, with rights that differ ([docs/api.md](docs/api.md#who-may-do-what)),
 - it keeps the networks in `/var/lib/stormwifi`, a file for each, which only root can read; one can also be written by hand
   or put into an image ([docs/networks.md](docs/networks.md)),
 - it runs `dhcp INTERFACE` for the address; `--dhcp` names another program with the same
   arguments, and `--no-dhcp` leaves addresses to something else.
 
-`--interface NAME` (repeatable) limits the daemon to some interfaces, `--store DIRECTORY`
+`--wait-for-card` does nothing until there is a Wi-Fi card, `--interface NAME` (repeatable) limits the daemon to some interfaces, `--store DIRECTORY`
 moves the stored networks, and `--driver-joins` leaves authentication to the driver (no WPA3).
 
 After a start it joins the stored network in reach with the highest priority, and of
@@ -60,9 +61,17 @@ for a stronger access point of the same network and moves there.
 
 ## How it ships
 
-Not yet: there is no service unit or package. `cargo build --release` makes
-`stormwifid` and `stormwifi`, and the test guest (`deploy/test-guest.sh`) installs them by
-hand. Packaging for StormCOS Lite and stormdesk is #2. Not verified yet on a real card (#1).
+As the package `stormwifi` for StormCOS Lite: both programs, static and without C (linked with
+[stormrt](https://github.com/glennswest/stormrt)), and `stormwifid.service`, which is started at
+boot. The service sleeps until the machine has a Wi-Fi card, whenever that comes. Everyone can
+open its socket, and [docs/api.md](docs/api.md#who-may-do-what) says who may do what.
+`OPTIONS="..."` in `/etc/sysconfig/stormwifid` gives the daemon more options.
+
+`deploy/build-rpm.sh OUTDIR` makes the package from the commit that is checked out. It is not
+signed; the image build or the channel that takes it does that. It needs `dhcp` of
+`stormshell-recoverctl`. Something else that runs `dhcp` on the same interface gets in its way.
+
+Not verified yet on a real card (#24).
 
 ## Build and test
 

@@ -29,6 +29,9 @@ pub struct Known {
     pub priority: i32,
     /// Grows with each join. It is the time where the clock is right.
     pub last_used: u64,
+    /// The user who added it, if it was not root.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<u32>,
 }
 
 /// A file as a person may write it (docs/networks.md). A field that is not known is an
@@ -51,6 +54,7 @@ struct Written {
     priority: i32,
     #[serde(default)]
     last_used: u64,
+    owner: Option<u32>,
 }
 
 /// The parser's own error would have the value in it, and errors go to the log.
@@ -103,6 +107,7 @@ impl Written {
             autoconnect: self.autoconnect,
             priority: self.priority,
             last_used: self.last_used,
+            owner: self.owner,
         })
     }
 }
@@ -130,6 +135,7 @@ impl Known {
             autoconnect: self.autoconnect,
             priority: self.priority,
             connected,
+            owner: self.owner,
         }
     }
 }
@@ -308,6 +314,7 @@ pub mod tests {
             autoconnect: true,
             priority,
             last_used,
+            owner: None,
         }
     }
 
@@ -376,11 +383,14 @@ pub mod tests {
         assert_eq!(cafe.ssid(), b"caf\xe9");
         assert_eq!(cafe.security, Security::Open);
         let all = r#"{"ssid": "a", "ssid_hex": "61", "security": "wpa3", "password": "x",
-            "hidden": true, "autoconnect": false, "priority": -2, "last_used": 7}"#;
+            "hidden": true, "autoconnect": false, "priority": -2, "last_used": 7, "owner": 1000}"#;
         let all = written(all).unwrap();
         assert_eq!(all.security, Security::Wpa3);
         assert!(all.hidden && !all.autoconnect);
-        assert_eq!((all.priority, all.last_used), (-2, 7));
+        assert_eq!(
+            (all.priority, all.last_used, all.owner),
+            (-2, 7, Some(1000))
+        );
     }
 
     #[test]

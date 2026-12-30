@@ -27,6 +27,7 @@ One JSON object. Only the name is always needed.
 | `hidden` | `false` | `true` for a network that does not send its name |
 | `autoconnect` | `true` | `false`: it is joined only when a person asks |
 | `priority` | `0` | a whole number. Of the networks in reach the one with the highest is joined |
+| `owner` | the machine's | the number of the user who added it, who may change and forget it ([api.md](api.md#who-may-do-what)) |
 | `last_used` | `0` | the daemon writes it. Of those with the same priority, the one used last is joined |
 
 A network with a password is never joined where it is open.

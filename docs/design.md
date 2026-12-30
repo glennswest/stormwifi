@@ -5,6 +5,9 @@ switches, signals and clients, and for the next deadline of an interface.
 
 | Module | |
 |---|---|
+| `card` | waits for the first Wi-Fi card |
+| `access` | who may ask what |
+| `radio` | the radio switch as it was left |
 | `daemon` | the loop, the clients, and which interface a request or event is for |
 | `station` | one interface: scanning, joining, roaming, and what it does by itself |
 | `select` | which network to join and which access point to move to |
@@ -60,6 +63,13 @@ then longer, up to 5 minutes.
 
 Each interface follows the switch of its own radio, which `/sys/class/rfkill` tells, as the
 kernel does. Other switches count only for a radio whose own is not known.
+
+The kernel forgets the switches with each boot. The daemon stores what the last `radio` request
+said in `/var/lib/stormwifi/radio`, with the number of the boot, and applies it at its first start
+after another boot. What another program switches after that stays.
+
+With `--wait-for-card` it sleeps until the kernel has a radio, as nl80211 may not be there before.
+It hears of devices from the kernel (`NETLINK_KOBJECT_UEVENT`) and looks by itself every 5 seconds.
 
 If a connection ends, it scans and joins again. The address stays for 30 seconds, for a
 connection to the same network.

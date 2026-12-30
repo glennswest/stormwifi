@@ -311,6 +311,7 @@ impl Station {
     pub fn connect(
         &mut self,
         request: &Connect,
+        user: u32,
         system: &mut System,
         now: Instant,
     ) -> Result<(), Failure> {
@@ -333,6 +334,7 @@ impl Station {
                     autoconnect: true,
                     priority: 0,
                     last_used: 0,
+                    owner: (user != 0).then_some(user),
                 },
                 security: None,
             },

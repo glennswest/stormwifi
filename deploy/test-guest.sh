@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The checks, then the test guest: a UEFI disk with a Linux kernel, mac80211_hwsim,
-# hostapd and stormwifid, booted in QEMU (docs/testing.md).
+# hostapd, rustysd and the package of stormwifi, booted in QEMU (docs/testing.md).
 #
 #   SC_BUILD_OUT=tmp/guest-out.tar.zst SC_BUILD_OUT_TO=tmp/guest-out.tar.zst \
 #       sc-build --wait deploy/test-guest.sh
@@ -26,12 +26,15 @@ packages=(
 # StormCOS Lite's own DHCP client, in the layer of its administration tools.
 STORMSHELL=7e1eebd5
 ADMIN_LAYER=3af9abee
+# Its service manager, which starts the unit.
+RUSTYSD=698ccf27244671a57e4be5f43298ce28b494c4da
 # -----------------------------------------------------------------------------
 
 work=$root/tmp/guest
 out=$root/tmp/guest-out
 rm -rf "$work" "$out"
-mkdir -p "$work/rpm" "$work/tree/modules" "$work/tree/bin" "$out"
+mkdir -p "$work/rpm" "$work/tree/modules" "$work/tree/usr/bin" "$out"
+ln -s usr/bin "$work/tree/bin"
 finish() { # whatever happened, hand over the log and the lock file
   local result=$?
   cp Cargo.lock "$out/" 2>/dev/null || true
@@ -44,7 +47,9 @@ checked=pass
 deploy/check.sh || checked=fail
 locked=()
 [[ ! -f Cargo.lock ]] || locked=(--locked)
-cargo build "${locked[@]}" --workspace --release
+cargo build "${locked[@]}" --package stormwifi-guest --release
+echo "== the package =="
+deploy/build-rpm.sh "$out"
 release=${CARGO_TARGET_DIR:-target}/release
 
 echo "== the guest =="
@@ -67,10 +72,18 @@ tar -C "$work/tools" -xzf "$layer"
 install -m 755 "$(find "$work/tools" -type f -name recoverctl | head -1)" "$work/tree/bin/recoverctl"
 ln -s recoverctl "$work/tree/bin/dhcp"
 
-install -m 755 "$release/stormwifid" "$release/stormwifi" "$work/tree/bin/"
+# The programs and the unit as they ship.
+rpm2cpio "$out"/stormwifi-*.x86_64.rpm | (cd "$work/tree" && cpio -idm --quiet)
+rmdir "$work/tree/var/lib/stormwifi"
+git clone --quiet https://github.com/glennswest/rustysd.git "$work/rustysd"
+git -C "$work/rustysd" checkout --quiet --detach "$RUSTYSD"
+(cd "$work/rustysd" && CARGO_TARGET_DIR=$work/rustysd/target cargo build --locked --release --bin rustysd)
+install -m 755 "$work/rustysd/target/release/rustysd" "$work/tree/usr/bin/rustysd"
+ln -s rustysd "$work/tree/usr/bin/systemctl"
+ln -s rustysd "$work/tree/usr/bin/journalctl"
 install -m 755 "$release/stormwifi-guest" "$work/tree/init"
 install -m 755 "$work/rpm/usr/bin/hostapd" "$work/rpm/usr/bin/hostapd_cli" "$work/tree/bin/"
-for program in "$work/tree/init" "$work/tree/bin/"{stormwifid,stormwifi,hostapd,hostapd_cli}; do
+for program in "$work/tree/init" "$work/tree/bin/"{rustysd,hostapd,hostapd_cli}; do
   libraries=$(LD_LIBRARY_PATH=$work/rpm/usr/lib64 ldd "$program")
   if grep "not found" <<<"$libraries"; then exit 1; fi
   grep -o '/[^ ]*' <<<"$libraries" | sort -u | while read -r library; do

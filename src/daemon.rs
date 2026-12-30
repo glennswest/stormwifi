@@ -1,7 +1,9 @@
 //! The daemon: the interfaces, the clients on the socket, and the loop around them.
 
+use crate::access::{self, Access, Rules};
 use crate::api::{self, Answer, Call, ErrorCode, Event, Failure, Line, Request, State, Status};
 use crate::nl80211::{command, Wifi};
+use crate::radio;
 use crate::rfkill::{Blocked, Rfkill};
 use crate::rtnl::Route;
 use crate::station::{Changes, Options, Station, System};
@@ -19,11 +21,16 @@ use std::time::Instant;
 const LONGEST_LINE: usize = 1 << 16;
 const MOST_WAITING: usize = 1 << 20;
 const MOST_CLIENTS: usize = 64;
+/// So that nobody but root can take all the places.
+const MOST_OF_ONE_USER: usize = 16;
 
 pub struct Settings {
     pub socket: PathBuf,
     /// The group that may use the socket beside root.
     pub group: Option<u32>,
+    /// The group that may do everything. With it the socket is open to everyone, and
+    /// `access` says who may ask what.
+    pub administrators: Option<String>,
     pub store: PathBuf,
     /// Only these interfaces; all if there is none.
     pub interfaces: Vec<String>,
@@ -31,6 +38,7 @@ pub struct Settings {
 }
 
 struct Client {
+    user: u32,
     stream: UnixStream,
     input: Vec<u8>,
     output: Vec<u8>,
@@ -92,6 +100,7 @@ impl Client {
 
 pub struct Daemon {
     settings: Settings,
+    rules: Rules,
     system: System,
     rfkill: Option<Rfkill>,
     stations: Vec<Station>,
@@ -100,7 +109,7 @@ pub struct Daemon {
     signals: OwnedFd,
 }
 
-fn listen(path: &Path, group: Option<u32>) -> io::Result<UnixListener> {
+fn listen(path: &Path, group: Option<u32>, mode: u32) -> io::Result<UnixListener> {
     if let Some(directory) = path.parent() {
         DirBuilder::new()
             .recursive(true)
@@ -119,10 +128,7 @@ fn listen(path: &Path, group: Option<u32>) -> io::Result<UnixListener> {
     }
     let listener = UnixListener::bind(path)?;
     std::os::unix::fs::chown(path, None, group)?;
-    fs::set_permissions(
-        path,
-        fs::Permissions::from_mode(if group.is_some() { 0o660 } else { 0o600 }),
-    )?;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
     listener.set_nonblocking(true)?;
     Ok(listener)
 }
@@ -142,14 +148,34 @@ impl Daemon {
             options: settings.options.clone(),
         };
         let rfkill = match Rfkill::open() {
-            Ok(rfkill) => Some(rfkill),
+            Ok(mut rfkill) => {
+                if let Some(on) = radio::at_start(&settings.store) {
+                    let word = if on { "on" } else { "off" };
+                    println!("stormwifid: the radios go {word}, as they were left");
+                    let done = rfkill
+                        .block(!on)
+                        .and_then(|()| rfkill.receive())
+                        .and_then(|()| radio::remember(&settings.store, on));
+                    if let Err(error) = done {
+                        eprintln!("stormwifid: the radio switches: {error}");
+                    }
+                }
+                Some(rfkill)
+            }
             Err(error) => {
                 println!("stormwifid: no radio switches: /dev/rfkill: {error}");
                 None
             }
         };
-        let listener = listen(&settings.socket, settings.group).map_err(context("the socket"))?;
+        let mode = match (&settings.administrators, settings.group) {
+            (Some(_), _) => 0o666,
+            (None, Some(_)) => 0o660,
+            (None, None) => 0o600,
+        };
+        let listener =
+            listen(&settings.socket, settings.group, mode).map_err(context("the socket"))?;
         let mut this = Self {
+            rules: Rules::new(settings.administrators.clone()),
             settings,
             system,
             rfkill,
@@ -357,10 +383,18 @@ impl Daemon {
 
     fn accept(&mut self) {
         while let Ok((stream, _)) = self.listener.accept() {
-            if self.clients.len() >= MOST_CLIENTS || stream.set_nonblocking(true).is_err() {
+            let Ok(user) = sys::peer_user(stream.as_raw_fd()) else {
+                continue;
+            };
+            let same = self.clients.iter().filter(|client| client.user == user);
+            if self.clients.len() >= MOST_CLIENTS
+                || (user != 0 && same.count() >= MOST_OF_ONE_USER)
+                || stream.set_nonblocking(true).is_err()
+            {
                 continue;
             }
             self.clients.push(Client {
+                user,
                 stream,
                 input: Vec::new(),
                 output: Vec::new(),
@@ -376,11 +410,16 @@ impl Daemon {
             let answer = match serde_json::from_slice::<Call>(&line) {
                 Ok(call) => {
                     let id = call.id;
-                    if call.request == Request::Subscribe {
-                        self.clients[at].subscribed = true;
-                    }
-                    match self.answer(call, now) {
-                        Ok(answer) => Line::Answer { id, answer },
+                    let (user, subscribes) =
+                        (self.clients[at].user, call.request == Request::Subscribe);
+                    match self
+                        .allowed(user, &call.request)
+                        .and_then(|()| self.answer(call, user, now))
+                    {
+                        Ok(answer) => {
+                            self.clients[at].subscribed |= subscribes;
+                            Line::Answer { id, answer }
+                        }
                         Err(error) => Line::Error { id, error },
                     }
                 }
@@ -442,7 +481,23 @@ impl Daemon {
             .collect()
     }
 
-    fn answer(&mut self, call: Call, now: Instant) -> Result<Answer, Failure> {
+    /// It is asked each time, as people sign in and out while a client is connected.
+    fn allowed(&self, user: u32, request: &Request) -> Result<(), Failure> {
+        let name = match request {
+            Request::Connect(connect) => Some(&connect.name),
+            Request::Change(change) => Some(&change.name),
+            Request::Forget(name) => Some(name),
+            _ => None,
+        };
+        let owner = name
+            .and_then(api::Name::bytes)
+            .and_then(|ssid| self.system.store.get(&ssid))
+            .map(|known| known.owner);
+        access::allowed(self.rules.of(user), user, request, owner)
+            .map_err(|words| Failure::new(ErrorCode::NotAllowed, words))
+    }
+
+    fn answer(&mut self, call: Call, user: u32, now: Instant) -> Result<Answer, Failure> {
         let at = self.station(call.interface.as_deref());
         let no_card = || Failure::new(ErrorCode::NoCard, "there is no such Wi-Fi interface");
         if call.interface.is_some() && at.is_none() {
@@ -469,9 +524,12 @@ impl Daemon {
             Request::Scan => {
                 self.stations[at.ok_or_else(no_card)?].scan(true, &mut self.system, now)?
             }
-            Request::Connect(connect) => {
-                self.stations[at.ok_or_else(no_card)?].connect(&connect, &mut self.system, now)?
-            }
+            Request::Connect(connect) => self.stations[at.ok_or_else(no_card)?].connect(
+                &connect,
+                user,
+                &mut self.system,
+                now,
+            )?,
             Request::Disconnect => {
                 self.stations[at.ok_or_else(no_card)?].disconnect(&mut self.system)
             }
@@ -518,6 +576,9 @@ impl Daemon {
                 rfkill.block(!on).map_err(|error| {
                     Failure::new(ErrorCode::System, format!("/dev/rfkill: {error}"))
                 })?;
+                if let Err(error) = radio::remember(&self.settings.store, on) {
+                    eprintln!("stormwifid: the radio switch is not stored: {error}");
+                }
                 self.switched(now);
                 let blocked = self.blocked(at.filter(|_| call.interface.is_some()));
                 if on && blocked.hard {
@@ -532,7 +593,12 @@ impl Daemon {
     }
 
     fn tell(&mut self, event: &Event) {
-        for client in self.clients.iter_mut().filter(|client| client.subscribed) {
+        let rules = &self.rules;
+        for client in self
+            .clients
+            .iter_mut()
+            .filter(|client| client.subscribed && rules.of(client.user) != Access::Nothing)
+        {
             client.send(&Line::Event(event.clone()));
         }
     }
@@ -580,6 +646,7 @@ mod tests {
         ours.set_nonblocking(true).unwrap();
         (
             Client {
+                user: 0,
                 stream: ours,
                 input: Vec::new(),
                 output: Vec::new(),

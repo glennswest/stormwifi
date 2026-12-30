@@ -2,7 +2,9 @@
 //!
 //! Written from IEEE 802.11-2020 and the kernel's nl80211 UAPI alone.
 
+pub mod access;
 pub mod api;
+pub mod card;
 pub mod client;
 pub mod crypto;
 pub mod daemon;
@@ -12,6 +14,7 @@ pub mod lease;
 pub mod netlink;
 pub mod nl80211;
 pub mod packet;
+pub mod radio;
 pub mod rfkill;
 pub mod rtnl;
 pub mod sae;

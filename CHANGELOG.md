@@ -3,6 +3,12 @@
 ## [Unreleased]
 
 ### 2026-12-30
+- **feat:** the package `stormwifi` for StormCOS Lite, `deploy/build-rpm.sh`: static programs without C, and `stormwifid.service`, started at boot (#2).
+- **feat:** `--wait-for-card`: the daemon sleeps until the machine has a Wi-Fi card (#2).
+- **feat:** `--administrators GROUP`: everyone can open the socket, and the daemon looks at who asks. Root and the group may do everything. A person who is signed in at the screen uses Wi-Fi, and changes or forgets only networks that they added. The new error is `not_allowed`, and `known` has `owner` (#2).
+- **feat:** `radio on` and `radio off` are stored, and applied again after a boot (#2).
+- **fix:** the command line said nothing and ended well when the daemon had closed its connection. Now it is an error (#2).
+- **test:** the guest runs the programs of the package, and the unit with rustysd, first without a card (#2).
 - **feat:** a network can be given as a file, of which a name and a password are enough: `{"ssid": "home", "password": "insert_password"}` in `/var/lib/stormwifi/home.json` is joined at boot. `docs/networks.md` describes it (#21, #1).
 - **fix:** a file with a name of its own stays the one file of its network. Before, a join made a second one, and `forget` failed (#21).
 - **fix:** a stored file with an unknown field or an unusable value is told of and not used, and the message never has the password in it. Before, a misspelt `password` was ignored (#21).

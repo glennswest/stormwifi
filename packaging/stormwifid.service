@@ -1,0 +1,15 @@
+[Unit]
+Description=Wi-Fi: joins known networks, and others for people at the screen
+Documentation=https://github.com/glennswest/stormwifi
+After=local-fs.target
+
+[Service]
+# It sleeps until the kernel has a Wi-Fi card, whenever that comes. Until then there is no socket.
+ExecStart=/usr/bin/stormwifid --wait-for-card --administrators wheel $OPTIONS
+# For a machine that needs more: OPTIONS="--interface wlan0"
+EnvironmentFile=-/etc/sysconfig/stormwifid
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

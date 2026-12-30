@@ -81,6 +81,28 @@ fn state_partition() -> Result<String> {
     Err("no disk with a second partition".into())
 }
 
+/// People of the machine: ann is an administrator, bob and carol are signed in at the
+/// screen, and eve is not.
+fn people() -> Result<()> {
+    fs::write(
+        "/etc/passwd",
+        "root:x:0:0::/:/bin/sh\nann:x:1000:1000::/:/bin/sh\nbob:x:1001:1001::/:/bin/sh\ncarol:x:1002:1002::/:/bin/sh\neve:x:1003:1003::/:/bin/sh\n",
+    )
+    .at("/etc/passwd")?;
+    fs::write("/etc/group", "root:x:0:\nwheel:x:10:ann\n").at("/etc/group")?;
+    for user in [1001, 1002] {
+        let path = format!("/run/user/{user}");
+        fs::create_dir_all(&path).at(&path)?;
+        std::os::unix::fs::chown(&path, Some(user), Some(user)).at(&path)?;
+    }
+    Ok(())
+}
+
+/// The card comes with this.
+fn load_radios() -> Result<()> {
+    load("mac80211_hwsim", "radios=4")
+}
+
 fn prepare() -> Result<u32> {
     mount("proc", "/proc", "proc")?;
     mount("sysfs", "/sys", "sysfs")?;
@@ -91,14 +113,9 @@ fn prepare() -> Result<u32> {
     mount("tmpfs", "/tmp", "tmpfs")?;
     fs::create_dir_all("/etc").at("/etc")?;
     mount(&state_partition()?, "/var/lib", "ext4")?;
-    for (module, options) in [
-        ("rfkill", ""),
-        ("libarc4", ""),
-        ("cfg80211", ""),
-        ("mac80211", ""),
-        ("mac80211_hwsim", "radios=4"),
-    ] {
-        load(module, options)?;
+    people()?;
+    for module in ["rfkill", "libarc4", "cfg80211", "mac80211"] {
+        load(module, "")?;
     }
     let count = fs::read_to_string("/var/lib/boots")
         .ok()
@@ -140,13 +157,13 @@ fn main() {
         std::process::exit(2);
     }
     // The kernel gives none, and Fedora's C library then looks in /usr/bin only.
-    std::env::set_var("PATH", "/bin");
+    std::env::set_var("PATH", "/usr/bin");
     let result = prepare().and_then(|boot| {
         println!("GUEST: boot {boot}");
         let passed = match boot {
             1 => checks::first_boot(),
-            2 => checks::second_boot(),
-            _ => checks::third_boot(),
+            2 => load_radios().and_then(|()| checks::second_boot()),
+            _ => load_radios().and_then(|()| checks::third_boot()),
         }?;
         Ok((boot, passed))
     });
