@@ -13,8 +13,17 @@ handshakes against the other side written in the tests.
 - StormCOS Lite's `dhcp`.
 
 It boots the disk in QEMU. The first program, `test/guest`, prints a JSON line for each
-check. After the first round it restarts the machine, and the second boot has to join by
-itself with what the first one stored. The last line is `STORMWIFI-GUEST: PASS` or `FAIL`.
+check. It restarts the machine twice:
+
+1. The disk is made with two networks as files in `/var/lib/stormwifi`, one with no more than
+   a name and a password (`test/guest/networks`, [networks.md](networks.md)). The first boot
+   has only these. `network-file` expects that they are joined without a request, with an
+   address and traffic, and the first one again after its access point was gone.
+2. `network-file-after-restart` expects the same again, and that `forget` removes the files.
+   Then come all other checks.
+3. The third boot has to join by itself with what the second one stored.
+
+The last line is `STORMWIFI-GUEST: PASS` or `FAIL`.
 
 ```sh
 SC_BUILD_OUT=tmp/guest-out.tar.zst SC_BUILD_OUT_TO=tmp/guest-out.tar.zst \

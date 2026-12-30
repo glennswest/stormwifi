@@ -1,6 +1,6 @@
 //! The first program of the test guest. It loads mac80211_hwsim, puts three of its radios
 //! into network namespaces of their own with hostapd on each, runs stormwifid on the
-//! fourth, and says on the console what works. Halfway it restarts the machine.
+//! fourth, and says on the console what works. It restarts the machine twice.
 
 mod access_point;
 mod air;
@@ -143,15 +143,15 @@ fn main() {
     std::env::set_var("PATH", "/bin");
     let result = prepare().and_then(|boot| {
         println!("GUEST: boot {boot}");
-        let passed = if boot == 1 {
-            checks::first_boot()
-        } else {
-            checks::second_boot()
+        let passed = match boot {
+            1 => checks::first_boot(),
+            2 => checks::second_boot(),
+            _ => checks::third_boot(),
         }?;
         Ok((boot, passed))
     });
     match result {
-        Ok((1, true)) => {
+        Ok((1 | 2, true)) => {
             println!("GUEST: restart");
             stop(libc::RB_AUTOBOOT);
         }

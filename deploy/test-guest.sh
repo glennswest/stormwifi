@@ -108,7 +108,10 @@ mcopy -i "$work/esp" "$work/grub.cfg" ::/EFI/BOOT/grub.cfg
 mcopy -i "$work/esp" "$modules/vmlinuz" ::/linux
 mcopy -i "$work/esp" "$work/initramfs" ::/initramfs
 truncate -s ${state_mib}M "$work/state"
-mkfs.ext4 -q -F -L stormwifi "$work/state"
+# Two networks as files, as a person or an image gives them (docs/networks.md).
+mkdir -p "$work/var/stormwifi"
+install -m 644 test/guest/networks/*.json "$work/var/stormwifi/"
+mkfs.ext4 -q -F -L stormwifi -d "$work/var" "$work/state"
 dd if="$work/esp" of="$image" bs=1M seek=1 conv=notrunc,sparse status=none
 dd if="$work/state" of="$image" bs=1M seek=$((1 + esp_mib)) conv=notrunc,sparse status=none
 (cd "$out" && sha256sum stormwifi-guest.raw | tee SHA256SUMS)

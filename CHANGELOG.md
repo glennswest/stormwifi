@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### 2026-12-30
+- **feat:** a network can be given as a file, of which a name and a password are enough: `{"ssid": "home", "password": "insert_password"}` in `/var/lib/stormwifi/home.json` is joined at boot. `docs/networks.md` describes it (#21, #1).
+- **fix:** a file with a name of its own stays the one file of its network. Before, a join made a second one, and `forget` failed (#21).
+- **fix:** a stored file with an unknown field or an unusable value is told of and not used, and the message never has the password in it. Before, a misspelt `password` was ignored (#21).
+- **test:** the guest's disk is made with two such files. They are joined at the first boot, after the access point was gone, and after a restart (#21).
+
 ### 2026-12-29
 - **fix:** when the last message of a handshake for a new key is lost, the connection goes on: the old key stays in use until the access point has acknowledged the message (#23).
 - **fix:** an access point that starts the first handshake over, because our last message was lost, gets answers that it can read without a key (#23).

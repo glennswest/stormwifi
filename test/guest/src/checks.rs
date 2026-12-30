@@ -8,7 +8,7 @@ use serde_json::json;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -18,6 +18,7 @@ use stormwifi::ie::{Security, CIPHER_CCMP_128};
 use stormwifi::nl80211::Wifi;
 use stormwifi::Mac;
 
+const STORE: &str = "/var/lib/stormwifi";
 const PASSWORD: &str = "insert_password";
 const OTHER: &str = "other_password";
 const WPA2: &str = "wpa=2\nwpa_key_mgmt=WPA-PSK\nrsn_pairwise=CCMP\nwpa_passphrase=insert_password";
@@ -835,10 +836,84 @@ fn priority(lab: &mut Lab) -> Result<()> {
     lab.stop_daemon()
 }
 
+/// The two files that the disk was made with (`test/guest/networks`), as a person writes
+/// them. After a join they are still the only ones, and root's alone.
+fn expect_files() -> Result<()> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(STORE).at(STORE)? {
+        let entry = entry.at(STORE)?;
+        let found = entry.metadata().at(STORE)?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        ensure(found.mode() & 0o777 == 0o600 && found.uid() == 0, || {
+            format!("{name}: mode {:o}, user {}", found.mode(), found.uid())
+        })?;
+        names.push(name);
+    }
+    names.sort();
+    ensure(names == ["cabin.json", "home.json"], || {
+        format!("{names:?}")
+    })
+}
+
+/// Nothing but a file: the network is joined at the start, and again when its access point
+/// was gone.
+fn network_file(lab: &mut Lab) -> Result<()> {
+    lab.points[0].start("home", WPA2)?;
+    lab.start_daemon(&[])?;
+    expect_files()?;
+    until("the network of the file", 30, |status| {
+        is_on(status, "home")
+    })?;
+    lab.joined("home", Some(AKM_PSK))?;
+    println!("{}", cli(&["status"], "")?);
+    lab.points[0].vanish()?;
+    until("the loss", 60, |status| status.state != State::Connected)?;
+    lab.points[0].start("home", WPA2)?;
+    until("the network again", 60, |status| is_on(status, "home"))?;
+    lab.joined("home", Some(AKM_PSK))?;
+    lab.points[0].vanish()?;
+    lab.points[0].start("cabin", WPA3)?;
+    until("the WPA3 network of the file", 60, |status| {
+        is_on(status, "cabin")
+    })?;
+    lab.joined("cabin", Some(AKM_SAE))?;
+    expect_files()?;
+    lab.stop_daemon()
+}
+
+/// The same after a restart of the machine, and then the files go with `forget`.
+fn network_file_again(lab: &mut Lab) -> Result<()> {
+    lab.points[0].start("home", WPA2)?;
+    lab.start_daemon(&[])?;
+    until("the network of the file", 30, |status| {
+        is_on(status, "home")
+    })?;
+    lab.joined("home", Some(AKM_PSK))?;
+    lab.points[0].vanish()?;
+    lab.points[0].start("cabin", WPA3)?;
+    until("the WPA3 network of the file", 60, |status| {
+        is_on(status, "cabin")
+    })?;
+    lab.joined("cabin", Some(AKM_SAE))?;
+    expect_files()?;
+    forget_all()?;
+    let left = fs::read_dir(STORE).at(STORE)?.count();
+    ensure(left == 0, || format!("{left} files are left"))?;
+    lab.start_daemon(&[])?;
+    ensure(known()?.is_empty(), || "a forgotten network is back".into())
+}
+
+/// The first boot of the disk, with no more than the files it was made with.
 pub fn first_boot() -> Result<bool> {
     let mut lab = Lab::new()?;
-    lab.start_daemon(&[])?;
-    let checks: [(&str, Check); 25] = [
+    lab.check("network-file", network_file);
+    Ok(lab.end())
+}
+
+pub fn second_boot() -> Result<bool> {
+    let mut lab = Lab::new()?;
+    let checks: [(&str, Check); 26] = [
+        ("network-file-after-restart", network_file_again),
         ("scan", scan),
         ("open", open),
         ("wpa2", wpa2),
@@ -900,7 +975,7 @@ fn after_the_restart(lab: &mut Lab) -> Result<()> {
     lab.stop_daemon()
 }
 
-pub fn second_boot() -> Result<bool> {
+pub fn third_boot() -> Result<bool> {
     let mut lab = Lab::new()?;
     lab.check("autoconnect-after-restart", after_the_restart);
     Ok(lab.end())

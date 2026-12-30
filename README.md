@@ -46,7 +46,8 @@ stays in the foreground. It says what happens on its standard output, never a pa
 `stormwifid --help` lists the options; by default
 
 - it listens at `/run/stormwifi/stormwifi.sock`, for root only; `--socket-group` lets a group in,
-- it keeps the networks in `/var/lib/stormwifi`, a file for each, which only root can read,
+- it keeps the networks in `/var/lib/stormwifi`, a file for each, which only root can read; one can also be written by hand
+  or put into an image ([docs/networks.md](docs/networks.md)),
 - it runs `dhcp INTERFACE` for the address; `--dhcp` names another program with the same
   arguments, and `--no-dhcp` leaves addresses to something else.
 

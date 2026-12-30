@@ -15,7 +15,7 @@ switches, signals and clients, and for the next deadline of an interface.
 | `nl80211`, `netlink`, `rtnl` | the kernel's interfaces for Wi-Fi, addresses and links |
 | `packet`, `rfkill`, `sys` | key frames, the radio switches, system calls |
 | `lease` | runs the DHCP client and reads the lease it leaves in `/run/dhcp` |
-| `store` | the stored networks |
+| `store` | the stored networks, a file for each ([networks.md](networks.md)) |
 | `api`, `client` | the socket's messages, and a client for them |
 
 `eapol`, `sae`, `ie` and `select` do no input or output: they get bytes and say what to do.
