@@ -186,9 +186,12 @@ fn derive(
 pub enum Action {
     /// Send this frame to the access point.
     Send(Vec<u8>),
-    /// Send it unencrypted, although our pairwise key is installed: the access point
-    /// installs its own only when it has this frame.
+    /// Send it unencrypted, although our pairwise key is installed: the access point is
+    /// not known to have it, and installs its own only when it has the fourth message.
     SendPlain(Vec<u8>),
+    /// Send the fourth message where both sides have a pairwise key. The keys that come
+    /// after it are for when it has arrived: until then the access point uses the old one.
+    SendFourth(Vec<u8>),
     InstallPairwise(Zeroizing<Vec<u8>>),
     /// A key for group frames, or (`management`) for protected group management frames.
     InstallGroup {
@@ -272,8 +275,10 @@ pub struct Supplicant {
     /// For when our reply is lost and the access point repeats its message.
     reply: Option<Reply>,
     answered: bool,
-    /// The access point went on after the first handshake, so it has the pairwise key.
+    /// The access point is known to have the pairwise key.
     settled: bool,
+    /// Our last second message went out unencrypted although we have a key.
+    plain_second: bool,
 }
 
 impl Supplicant {
@@ -304,6 +309,7 @@ impl Supplicant {
             reply: None,
             answered: false,
             settled: false,
+            plain_second: false,
         })
     }
 
@@ -311,6 +317,11 @@ impl Supplicant {
     /// it could not check our MIC, so the password is not its own.
     pub fn password_doubted(&self) -> bool {
         self.answered && self.ptk.is_none()
+    }
+
+    /// Something came through that the access point had encrypted: it has our key.
+    pub fn settle(&mut self) {
+        self.settled = self.ptk.is_some();
     }
 
     pub fn complete(&self) -> bool {
@@ -350,17 +361,17 @@ impl Supplicant {
         }
         let answer = reply.frame.clone();
         let action = if frame.has(PAIRWISE) {
-            self.fourth_again(answer)
+            self.next_fourth(answer)
         } else {
             Action::Send(answer)
         };
         Ok(vec![action])
     }
 
-    /// The fourth message, when the third one came again and our key is installed already.
-    fn fourth_again(&self, answer: Vec<u8>) -> Action {
+    /// The fourth message, when a pairwise key is installed already.
+    fn next_fourth(&self, answer: Vec<u8>) -> Action {
         if self.settled {
-            Action::Send(answer)
+            Action::SendFourth(answer)
         } else {
             Action::SendPlain(answer)
         }
@@ -384,7 +395,7 @@ impl Supplicant {
         self.answered = true;
         // The replay counter is taken over only from frames with a MIC.
         let secure = frame.info & SECURE;
-        vec![Action::Send(build(
+        let answer = build(
             self.akm,
             Some(&ptk.kck),
             PAIRWISE | MIC | secure,
@@ -393,7 +404,15 @@ impl Supplicant {
             &nonce,
             &[0; 8],
             &self.own_elements,
-        ))]
+        );
+        // Either the access point never got our fourth message and starts over, or it has
+        // the key and wants a new one. If it does not take the one form, it gets the other.
+        self.plain_second = self.ptk.is_some() && !self.settled && !self.plain_second;
+        vec![if self.plain_second {
+            Action::SendPlain(answer)
+        } else {
+            Action::Send(answer)
+        }]
     }
 
     fn third(&mut self, frame: &KeyFrame) -> Result<Vec<Action>, KeyError> {
@@ -436,10 +455,16 @@ impl Supplicant {
         let mut actions = Vec::new();
         // A key is installed once. Again would set its packet number back.
         if self.ptk.as_ref() == Some(&ptk) {
-            actions.push(self.fourth_again(answer));
+            actions.push(self.next_fourth(answer));
         } else {
-            self.settled = !first_time;
-            actions.push(Action::Send(answer));
+            if first_time {
+                actions.push(Action::Send(answer));
+            } else {
+                // It took a second message that was encrypted, so it has the old key.
+                self.settled |= !self.plain_second;
+                actions.push(self.next_fourth(answer));
+            }
+            self.plain_second = false;
             actions.push(Action::InstallPairwise(ptk.tk.clone()));
             self.ptk = Some(ptk);
         }
@@ -704,7 +729,7 @@ mod tests {
 
     fn sent(actions: &[Action]) -> &[u8] {
         match &actions[0] {
-            Action::Send(frame) | Action::SendPlain(frame) => frame,
+            Action::Send(frame) | Action::SendPlain(frame) | Action::SendFourth(frame) => frame,
             other => panic!("{other:?} before the answer"),
         }
     }
@@ -828,23 +853,53 @@ mod tests {
         join(&mut authenticator, &mut supplicant);
         supplicant.receive(&authenticator.group()).unwrap();
         let actions = supplicant.receive(&authenticator.third()).unwrap();
-        assert!(matches!(actions[..], [Action::Send(_)]));
-        // It went on with a new pairwise key: with the same counter and with the next.
+        assert!(matches!(actions[..], [Action::SendFourth(_)]));
+        // It sent something else, and then wants a new pairwise key. The third message
+        // comes again with the same counter and with the next.
         let (mut authenticator, mut supplicant) = sides(ie::AKM_SAE, "insert_password");
+        supplicant.settle();
         join(&mut authenticator, &mut supplicant);
+        assert!(!supplicant.settled);
+        supplicant.settle();
         authenticator.anonce = [8; 32];
         let elements = supplicant.own_elements.clone();
         let actions = supplicant.receive(&authenticator.first()).unwrap();
+        assert!(matches!(actions[..], [Action::Send(_)]));
         assert!(authenticator.second(sent(&actions), &elements));
         let third = authenticator.third();
         let actions = supplicant.receive(&third).unwrap();
         assert!(matches!(
             actions[..],
-            [Action::Send(_), Action::InstallPairwise(_)]
+            [Action::SendFourth(_), Action::InstallPairwise(_)]
         ));
         for message in [third, authenticator.third()] {
             let actions = supplicant.receive(&message).unwrap();
-            assert!(matches!(actions[..], [Action::Send(_)]));
+            assert!(matches!(actions[..], [Action::SendFourth(_)]));
+        }
+    }
+
+    #[test]
+    fn a_handshake_that_starts_over_is_answered_in_both_forms() {
+        // The access point takes the plain second message, or only the encrypted one.
+        for plain in [true, false] {
+            let (mut authenticator, mut supplicant) = sides(ie::AKM_PSK, "insert_password");
+            join(&mut authenticator, &mut supplicant);
+            let elements = supplicant.own_elements.clone();
+            authenticator.anonce = [8; 32];
+            let mut actions = supplicant.receive(&authenticator.first()).unwrap();
+            assert!(matches!(actions[..], [Action::SendPlain(_)]));
+            if !plain {
+                actions = supplicant.receive(&authenticator.first()).unwrap();
+                assert!(matches!(actions[..], [Action::Send(_)]));
+            }
+            assert!(authenticator.second(sent(&actions), &elements));
+            for keys in [1, 0] {
+                let actions = supplicant.receive(&authenticator.third()).unwrap();
+                assert!(authenticator.accepts(sent(&actions)));
+                assert_eq!(matches!(actions[0], Action::SendPlain(_)), plain);
+                assert_eq!(matches!(actions[0], Action::SendFourth(_)), !plain);
+                assert_eq!(actions.len(), 1 + keys);
+            }
         }
     }
 

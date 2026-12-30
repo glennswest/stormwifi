@@ -31,6 +31,7 @@ pub mod command {
     pub const SET_CQM: u8 = 63;
     pub const NOTIFY_CQM: u8 = 64;
     pub const CONTROL_PORT_FRAME: u8 = 129;
+    pub const CONTROL_PORT_FRAME_TX_STATUS: u8 = 139;
 }
 
 mod attribute {
@@ -63,6 +64,7 @@ mod attribute {
     pub const AKM_SUITES: u16 = 76;
     pub const PREVIOUS_BSSID: u16 = 79;
     pub const KEY: u16 = 80;
+    pub const ACK: u16 = 92;
     pub const CQM: u16 = 94;
     pub const LOCAL_STATE_CHANGE: u16 = 95;
     pub const CONTROL_PORT_ETHERTYPE: u16 = 102;
@@ -78,8 +80,9 @@ mod attribute {
 
 const STATION_TYPE: u32 = 2;
 const FEATURE_SAE: u32 = 1 << 5;
-/// A number of a bit, in the list of the extended features.
+/// Numbers of bits, in the list of the extended features.
 const EXTENDED_CONTROL_PORT: usize = 26;
+const EXTENDED_CONTROL_PORT_STATUS: usize = 48;
 const AUTH_OPEN: u32 = 0;
 const AUTH_SAE: u32 = 4;
 const SCAN_FLUSH: u32 = 1 << 1;
@@ -93,6 +96,8 @@ pub struct Card {
     pub abilities: Abilities,
     /// Key frames can go through nl80211, which can send them unencrypted.
     pub plain_key_frames: bool,
+    /// And the card tells whether they arrived.
+    pub reports_key_frames: bool,
 }
 
 impl Card {
@@ -141,6 +146,8 @@ pub struct Event {
     pub status: Option<u16>,
     pub reason: Option<u16>,
     pub weak_signal: bool,
+    /// The access point acknowledged the frame, which is one of ours.
+    pub acknowledged: bool,
 }
 
 impl Event {
@@ -156,6 +163,7 @@ impl Event {
             status: get_u16(body, attribute::STATUS),
             reason: get_u16(body, attribute::REASON),
             weak_signal: threshold == Some(0),
+            acknowledged: get(body, attribute::ACK).is_some(),
         })
     }
 
@@ -422,12 +430,17 @@ impl Wifi {
     pub fn send_plain(&mut self, interface: u32, to: &Mac, frame: &[u8]) -> io::Result<()> {
         self.tell(
             command::CONTROL_PORT_FRAME,
-            &on(interface)
-                .bytes(attribute::MAC, to)
-                .u16(attribute::CONTROL_PORT_ETHERTYPE, ETHERTYPE)
+            &key_frame(interface, to, frame)
                 .flag(attribute::CONTROL_PORT_NO_ENCRYPT)
-                .flag(attribute::DONT_WAIT_FOR_ACK)
-                .bytes(attribute::FRAME, frame),
+                .flag(attribute::DONT_WAIT_FOR_ACK),
+        )
+    }
+
+    /// Send a key frame with the key that is installed. An event tells whether it arrived.
+    pub fn send_reported(&mut self, interface: u32, to: &Mac, frame: &[u8]) -> io::Result<()> {
+        self.tell(
+            command::CONTROL_PORT_FRAME,
+            &key_frame(interface, to, frame),
         )
     }
 
@@ -471,6 +484,13 @@ impl Wifi {
     }
 }
 
+fn key_frame(interface: u32, to: &Mac, frame: &[u8]) -> Attributes {
+    on(interface)
+        .bytes(attribute::MAC, to)
+        .u16(attribute::CONTROL_PORT_ETHERTYPE, ETHERTYPE)
+        .bytes(attribute::FRAME, frame)
+}
+
 fn interface(answer: &[u8]) -> Option<Interface> {
     if get_u32(answer, attribute::INTERFACE_TYPE)? != STATION_TYPE {
         return None;
@@ -500,9 +520,12 @@ fn add_to_card(card: &mut Card, answer: &[u8]) {
                 card.abilities.sae = number(data).is_some_and(|flags| flags & FEATURE_SAE != 0)
             }
             attribute::EXTENDED_FEATURES => {
-                card.plain_key_frames = data
-                    .get(EXTENDED_CONTROL_PORT / 8)
-                    .is_some_and(|bits| bits & (1 << (EXTENDED_CONTROL_PORT % 8)) != 0)
+                let has = |bit: usize| {
+                    data.get(bit / 8)
+                        .is_some_and(|bits| (bits >> (bit % 8)) & 1 == 1)
+                };
+                card.plain_key_frames = has(EXTENDED_CONTROL_PORT);
+                card.reports_key_frames = has(EXTENDED_CONTROL_PORT_STATUS);
             }
             _ => {}
         }
@@ -603,16 +626,20 @@ mod tests {
     }
 
     #[test]
-    fn a_card_that_sends_plain_key_frames() {
+    fn what_a_card_does_with_key_frames() {
         for (features, expected) in [
-            (&[0, 0, 0, 4][..], true),
-            (&[0xff, 0xff, 0xff, 0xfb, 0xff][..], false),
-            (&[0xff, 0xff, 0xff][..], false),
+            (&[0, 0, 0, 4][..], (true, false)),
+            (&[0, 0, 0, 4, 0, 0, 1][..], (true, true)),
+            (
+                &[0xff, 0xff, 0xff, 0xfb, 0xff, 0xff, 0xfe][..],
+                (false, false),
+            ),
+            (&[0xff, 0xff, 0xff][..], (false, false)),
         ] {
             let mut card = Card::default();
             let answer = Attributes::new().bytes(attribute::EXTENDED_FEATURES, features);
             add_to_card(&mut card, answer.as_slice());
-            assert_eq!(card.plain_key_frames, expected);
+            assert_eq!((card.plain_key_frames, card.reports_key_frames), expected);
         }
     }
 

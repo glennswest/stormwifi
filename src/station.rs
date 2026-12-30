@@ -23,6 +23,9 @@ use zeroize::Zeroizing;
 const SCAN_TIME: Duration = Duration::from_secs(20);
 const STEP_TIME: Duration = Duration::from_secs(5);
 const HANDSHAKE_TIME: Duration = Duration::from_secs(12);
+/// How long the access point has to repeat a message of the handshake. hostapd takes a
+/// second at most.
+const DELIVERY_TIME: Duration = Duration::from_millis(1200);
 /// Results of a scan are good for joining this long. The kernel forgets after 30 seconds.
 const FRESH: Duration = Duration::from_secs(10);
 const FIRST_SCAN: Duration = Duration::from_secs(5);
@@ -141,6 +144,16 @@ struct Link {
     /// Key frames that were here before the kernel told of the association.
     early: Vec<Vec<u8>>,
     deadline: Option<Instant>,
+    held: Option<Held>,
+}
+
+/// New keys that wait until our fourth message has arrived.
+struct Held {
+    fourth: Vec<u8>,
+    actions: Vec<Action>,
+    /// An acknowledgement can be lost too. If the access point does not repeat its message
+    /// until then, it has got ours.
+    until: Instant,
 }
 
 /// What a person asked for, until it is there or has failed.
@@ -771,6 +784,7 @@ impl Station {
             tokens: 0,
             supplicant: None,
             early: Vec::new(),
+            held: None,
             deadline: Some(now + if steps { STEP_TIME } else { STEP_TIME * 2 }),
         };
         if let Err(error) = self.first_step(&mut link, steps, system) {
@@ -916,6 +930,16 @@ impl Station {
     pub fn event(&mut self, event: &Event, system: &mut System, now: Instant) {
         match event.command {
             command::NEW_SCAN_RESULTS | command::SCAN_ABORTED => return self.scanned(system, now),
+            command::CONTROL_PORT_FRAME_TX_STATUS => {
+                // The kernel puts a header before the frame.
+                let held = self.link.as_ref().and_then(|link| link.held.as_ref());
+                if event.acknowledged
+                    && held.is_some_and(|held| event.frame.ends_with(&held.fourth))
+                {
+                    self.install_held(system, now);
+                }
+                return;
+            }
             command::NOTIFY_CQM if event.weak_signal => {
                 if self
                     .link
@@ -1282,9 +1306,56 @@ impl Station {
                 return self.fail(ErrorCode::Security, words.into(), system, now);
             }
         };
+        self.act(actions, system, now);
+    }
+
+    /// Send the fourth message of a handshake for new keys, and do the `rest` when it has
+    /// arrived. If it is lost, the access point repeats its message with the old key.
+    fn send_fourth(
+        &mut self,
+        fourth: Vec<u8>,
+        rest: Vec<Action>,
+        system: &mut System,
+        now: Instant,
+    ) -> io::Result<()> {
+        let Some(link) = &mut self.link else {
+            return Ok(());
+        };
+        let new = |action: &Action| matches!(action, Action::InstallPairwise(_));
+        let waits = link.held.is_some() || rest.iter().any(new);
+        if waits && self.card.reports_key_frames {
+            system
+                .wifi
+                .send_reported(self.interface.index, &link.bss.bssid, &fourth)?;
+            let mut actions = link.held.take().map_or_else(Vec::new, |held| held.actions);
+            actions.extend(rest);
+            link.held = Some(Held {
+                fourth,
+                actions,
+                until: now + DELIVERY_TIME,
+            });
+        } else {
+            self.socket.send(&link.bss.bssid, &fourth)?;
+            self.act(rest, system, now);
+        }
+        Ok(())
+    }
+
+    fn install_held(&mut self, system: &mut System, now: Instant) {
+        if let Some(held) = self.link.as_mut().and_then(|link| link.held.take()) {
+            self.act(held.actions, system, now);
+        }
+    }
+
+    fn act(&mut self, actions: Vec<Action>, system: &mut System, now: Instant) {
+        let Some(link) = &self.link else { return };
         let (bssid, plan, index) = (link.bss.bssid, link.plan.clone(), self.interface.index);
-        for action in actions {
+        let mut actions = actions.into_iter();
+        while let Some(action) = actions.next() {
             let result = match action {
+                Action::SendFourth(frame) => {
+                    self.send_fourth(frame, actions.by_ref().collect(), system, now)
+                }
                 Action::SendPlain(frame) if self.card.plain_key_frames => {
                     system.wifi.send_plain(index, &bssid, &frame)
                 }
@@ -1386,6 +1457,10 @@ impl Station {
         match outcome {
             Outcome::Nothing => return,
             Outcome::Bound => {
+                let link = self.link.as_mut();
+                if let Some(supplicant) = link.and_then(|link| link.supplicant.as_mut()) {
+                    supplicant.settle();
+                }
                 self.error = self
                     .error
                     .take()
@@ -1445,14 +1520,23 @@ impl Station {
             .and_then(Leasing::deadline);
         let link = self.link.as_ref().and_then(|link| link.deadline);
         let kept = self.kept.as_ref().map(|kept| kept.1);
-        [self.scanning, self.next_scan, leasing, link, kept]
+        let held = self.held_until();
+        [self.scanning, self.next_scan, leasing, link, kept, held]
             .into_iter()
             .flatten()
             .min()
     }
 
+    fn held_until(&self) -> Option<Instant> {
+        let held = self.link.as_ref()?.held.as_ref()?;
+        Some(held.until)
+    }
+
     pub fn tick(&mut self, system: &mut System, now: Instant) {
         let due = |at: Option<Instant>| at.is_some_and(|at| at <= now);
+        if due(self.held_until()) {
+            self.install_held(system, now);
+        }
         if due(self.kept.as_ref().map(|kept| kept.1)) {
             self.kept = None;
             self.drop_address(system);
