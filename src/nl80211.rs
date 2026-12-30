@@ -1,5 +1,6 @@
 //! The kernel's interface to Wi-Fi cards, from its UAPI (include/uapi/linux/nl80211.h).
 
+use crate::eapol::ETHERTYPE;
 use crate::ie::{self, Abilities, Plan};
 use crate::netlink::{
     attributes, generic, get, get_u16, get_u32, number, Attributes, Family, Message, Socket, DUMP,
@@ -29,6 +30,7 @@ pub mod command {
     pub const DISCONNECT: u8 = 48;
     pub const SET_CQM: u8 = 63;
     pub const NOTIFY_CQM: u8 = 64;
+    pub const CONTROL_PORT_FRAME: u8 = 129;
 }
 
 mod attribute {
@@ -63,15 +65,21 @@ mod attribute {
     pub const KEY: u16 = 80;
     pub const CQM: u16 = 94;
     pub const LOCAL_STATE_CHANGE: u16 = 95;
+    pub const CONTROL_PORT_ETHERTYPE: u16 = 102;
+    pub const CONTROL_PORT_NO_ENCRYPT: u16 = 103;
+    pub const DONT_WAIT_FOR_ACK: u16 = 142;
     pub const FEATURE_FLAGS: u16 = 143;
     pub const AUTH_DATA: u16 = 156;
     pub const SCAN_FLAGS: u16 = 158;
     pub const SPLIT_WIPHY_DUMP: u16 = 174;
     pub const SOCKET_OWNER: u16 = 204;
+    pub const EXTENDED_FEATURES: u16 = 217;
 }
 
 const STATION_TYPE: u32 = 2;
 const FEATURE_SAE: u32 = 1 << 5;
+/// A number of a bit, in the list of the extended features.
+const EXTENDED_CONTROL_PORT: usize = 26;
 const AUTH_OPEN: u32 = 0;
 const AUTH_SAE: u32 = 4;
 const SCAN_FLUSH: u32 = 1 << 1;
@@ -83,6 +91,8 @@ pub struct Card {
     pub max_ssids: usize,
     pub commands: Vec<u32>,
     pub abilities: Abilities,
+    /// Key frames can go through nl80211, which can send them unencrypted.
+    pub plain_key_frames: bool,
 }
 
 impl Card {
@@ -408,6 +418,19 @@ impl Wifi {
         )
     }
 
+    /// Send a key frame unencrypted, also when the pairwise key is installed.
+    pub fn send_plain(&mut self, interface: u32, to: &Mac, frame: &[u8]) -> io::Result<()> {
+        self.tell(
+            command::CONTROL_PORT_FRAME,
+            &on(interface)
+                .bytes(attribute::MAC, to)
+                .u16(attribute::CONTROL_PORT_ETHERTYPE, ETHERTYPE)
+                .flag(attribute::CONTROL_PORT_NO_ENCRYPT)
+                .flag(attribute::DONT_WAIT_FOR_ACK)
+                .bytes(attribute::FRAME, frame),
+        )
+    }
+
     /// Let everything pass, now that the keys are there.
     pub fn open_port(&mut self, interface: u32, bssid: &Mac) -> io::Result<()> {
         // The mask, and the value.
@@ -475,6 +498,11 @@ fn add_to_card(card: &mut Card, answer: &[u8]) {
             }
             attribute::FEATURE_FLAGS => {
                 card.abilities.sae = number(data).is_some_and(|flags| flags & FEATURE_SAE != 0)
+            }
+            attribute::EXTENDED_FEATURES => {
+                card.plain_key_frames = data
+                    .get(EXTENDED_CONTROL_PORT / 8)
+                    .is_some_and(|bits| bits & (1 << (EXTENDED_CONTROL_PORT % 8)) != 0)
             }
             _ => {}
         }
@@ -571,6 +599,20 @@ mod tests {
             assert_eq!((bss.ssid.len(), bss.hidden), (0, true));
             let bss = found(hidden, Some(&[0, 2, b'h', b'i']));
             assert_eq!((bss.ssid.as_slice(), bss.hidden), (&b"hi"[..], true));
+        }
+    }
+
+    #[test]
+    fn a_card_that_sends_plain_key_frames() {
+        for (features, expected) in [
+            (&[0, 0, 0, 4][..], true),
+            (&[0xff, 0xff, 0xff, 0xfb, 0xff][..], false),
+            (&[0xff, 0xff, 0xff][..], false),
+        ] {
+            let mut card = Card::default();
+            let answer = Attributes::new().bytes(attribute::EXTENDED_FEATURES, features);
+            add_to_card(&mut card, answer.as_slice());
+            assert_eq!(card.plain_key_frames, expected);
         }
     }
 

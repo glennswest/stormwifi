@@ -1285,7 +1285,11 @@ impl Station {
         let (bssid, plan, index) = (link.bss.bssid, link.plan.clone(), self.interface.index);
         for action in actions {
             let result = match action {
-                Action::Send(frame) => self.socket.send(&bssid, &frame),
+                Action::SendPlain(frame) if self.card.plain_key_frames => {
+                    system.wifi.send_plain(index, &bssid, &frame)
+                }
+                // A card without that ability encrypts it, as all frames.
+                Action::Send(frame) | Action::SendPlain(frame) => self.socket.send(&bssid, &frame),
                 Action::InstallPairwise(key) => {
                     system
                         .wifi
