@@ -22,7 +22,7 @@ wpa_supplicant or iwd code. hostapd is used as a binary, in tests only, as the a
 | #2 packaging for Lite and stormdesk | in progress, steps below |
 | #24 the Surface Go: scan, WPA2, WPA3, DHCP, restart | after #2 and stormkernel-wifi#44; needs hands on the machine |
 | #3 Wi-Fi settings page, airplane mode (guest checks `settings-page`, `airplane-mode`) | code written, to be built; the window of Settings waits for stormsettings#1 |
-| #4 top-bar Wi-Fi icon | after #2. What the applet slot of stormdesk (EXT-002) lacks is filed there when the build finds it |
+| #4 top-bar Wi-Fi icon | waits for stormdesk#149: the applet slot has no host, menu, text field or way to a socket |
 | #20 a firewall zone for a stored network | open |
 | #22 what the test guest cannot do | in part: it can lose frames (#17, #23) |
 
