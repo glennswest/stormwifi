@@ -36,8 +36,18 @@ switches, signals and clients, and for the next deadline of an interface.
    In the first handshake the access point installs the pairwise key only when it has our
    fourth message. If that is lost, our key is installed and the kernel would encrypt the
    next one, which the access point cannot read. So it goes out through nl80211 as a plain
-   frame, until the access point has gone on with a group key or a new pairwise key. A
-   driver without `CONTROL_PORT_OVER_NL80211` cannot do that and encrypts it.
+   frame, until the access point is known to have the key: by a group key handshake, by an
+   address from its DHCP server, or by a new handshake that it did encrypted. A driver
+   without `CONTROL_PORT_OVER_NL80211` cannot do that and encrypts it.
+   Until then a new first message can also be that of an access point that starts over. The
+   second message goes out plain, then encrypted if it is asked for again, and so on. The
+   fourth message has the form of the second one that was taken.
+   For a new pairwise key, both sides use the old one until the fourth message is there. So
+   the daemon installs the new keys when the card reports that it was acknowledged. Without
+   an acknowledgement it waits 1.2 seconds for the third message to come again, and answers
+   that. If it does not come, only the acknowledgement was lost, and the keys go in. With a
+   driver without `CONTROL_PORT_OVER_NL80211_TX_STATUS` they go in at once, and a lost
+   fourth message ends the connection, which is then joined again.
 4. The DHCP client runs. It runs again for each renewal.
 5. The network is stored, if it is new or its password was given.
 

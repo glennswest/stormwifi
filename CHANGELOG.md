@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 ### 2026-12-29
+- **fix:** when the last message of a handshake for a new key is lost, the connection goes on: the old key stays in use until the access point has acknowledged the message (#23).
+- **fix:** an access point that starts the first handshake over, because our last message was lost, gets answers that it can read without a key (#23).
+- **test:** the guest loses the last message for a new key, or its acknowledgement, for WPA2 and WPA3 (#23).
 - **fix:** when the last message of the first handshake is lost, the one that goes out again is not encrypted, so that the access point, which has no key yet, can read it, and the join succeeds (#17).
 - **test:** the guest can lose chosen frames between the simulated radios, and loses that message for WPA2 and WPA3 (#17).
 

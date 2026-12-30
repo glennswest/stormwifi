@@ -39,6 +39,14 @@ and passes it on or loses it. It loses the fourth message of the first handshake
 the same message as an ordinary packet, which the kernel encrypts, and passes that on. The
 access point must ask again, which shows that it could not read it. It then loses one more
 answer of the daemon and lets the next one through, and the join must succeed in the same
-association. That is done for WPA2 and for WPA3.
+association. That is done for WPA2 and for WPA3. In between, the daemon hears a first message
+as of an access point that starts over, and must answer it unencrypted. hostapd does not
+start over, so the rest of that handshake is in the unit tests only.
+
+`lost-rekey-message` loses the fourth message of a handshake for a new pairwise key, and then
+only its acknowledgement, for WPA2 and for WPA3. The connection must go on in the same
+association. Last, the guest loses the message but reports it as acknowledged. The daemon
+then takes the new key too early, and the access point must end the connection: so the check
+is known to see the loss.
 
 The radios are simulated: neither says anything about a real card, its driver or its firmware.

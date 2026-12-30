@@ -44,13 +44,37 @@ pub struct Seen {
     pub lost_after: u32,
     /// Plain ones that were passed on.
     pub passed: u32,
+    /// Plain second messages, after a first message as of an access point that starts over.
+    pub plain_seconds: u32,
+    /// Fourth messages of handshakes for a new key.
+    pub rekeys: u32,
 }
+
+/// What happens to the fourth messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fate {
+    /// Those of the first handshake are lost, until the access point has got an encrypted
+    /// one and has asked once more after that.
+    FirstLost,
+    /// The first one for a new key is lost.
+    RekeyLost,
+    /// It arrives, but its acknowledgement is lost.
+    RekeyUnacknowledged,
+    /// It is lost, but the station hears that it has arrived. So it takes the new key at
+    /// once, as it would without the report.
+    RekeyLostUnnoticed,
+}
+
+/// Whether the others hear a frame, and whether its sender hears an acknowledgement.
+type Way = (bool, bool);
+const THROUGH: Way = (true, true);
+const LOST: Way = (false, false);
 
 /// The first fourth message, which was lost.
 struct First {
     to: Mac,
     key_frame: Vec<u8>,
-    /// Of the whole frame in the air.
+    /// Of the frame in the air, after its header.
     length: usize,
 }
 
@@ -65,7 +89,11 @@ struct Medium {
     /// The daemon's radio, and all of them.
     station: Mac,
     radios: Vec<Mac>,
+    fate: Fate,
     first: Option<First>,
+    /// The channel of the last frame.
+    frequency: u32,
+    started_over: bool,
     seen: Seen,
 }
 
@@ -76,16 +104,41 @@ fn radio(mac: &Mac) -> Mac {
     name
 }
 
-/// The key frame in a data frame that is not encrypted, if it is a fourth message: for the
-/// pairwise key, with a MIC, secure, and neither asking for a reply nor with key data.
-fn fourth(frame: &[u8]) -> Option<&[u8]> {
-    let header = if frame[0] & 0x80 == 0 { 24 } else { 26 };
-    let key_frame = frame
-        .get(header..)?
-        .strip_prefix(&[0xaa, 0xaa, 3, 0, 0, 0, 0x88, 0x8e])?;
-    let info = u16::from_be_bytes([*key_frame.get(5)?, *key_frame.get(6)?]);
-    let right = info & 0x388 == 0x308 && key_frame.get(97..99)? == [0, 0];
-    right.then_some(key_frame)
+/// What a data frame has before a key frame.
+const LINK_HEADER: [u8; 8] = [0xaa, 0xaa, 3, 0, 0, 0, 0x88, 0x8e];
+/// The replay counter of our own first message, which no access point gets to.
+const COUNTER: [u8; 8] = [0xff; 8];
+
+/// A data frame after its header.
+fn content(frame: &[u8]) -> &[u8] {
+    &frame[if frame[0] & 0x80 == 0 { 24 } else { 26 }..]
+}
+
+/// Whether it is a fourth message: for the pairwise key, with a MIC, secure, and neither
+/// asking for a reply nor with key data.
+fn is_fourth(key_frame: &[u8]) -> bool {
+    let info = u16::from_be_bytes([key_frame[5], key_frame[6]]);
+    info & 0x388 == 0x308 && key_frame[97..99] == [0, 0]
+}
+
+/// The first message of a handshake, in a frame of the access point to the station.
+fn first_message(station: &Mac, first: &First) -> Vec<u8> {
+    // Data from the access point.
+    let mut frame = vec![0x08, 0x02, 0, 0];
+    for address in [station, &first.to, &first.to] {
+        frame.extend_from_slice(address);
+    }
+    frame.extend_from_slice(&[0, 0]);
+    frame.extend_from_slice(&LINK_HEADER);
+    let mut key_frame = [0; 99];
+    key_frame[..5].copy_from_slice(&[2, 3, 0, 95, 2]);
+    // For the pairwise key, asking for a reply, with the version of the handshake.
+    key_frame[6] = 0x88 | (first.key_frame[6] & 7);
+    key_frame[8] = 16;
+    key_frame[9..17].copy_from_slice(&COUNTER);
+    key_frame[17..49].fill(0x77);
+    frame.extend_from_slice(&key_frame);
+    frame
 }
 
 impl Medium {
@@ -122,65 +175,99 @@ impl Medium {
         Err("the simulation does not answer".into())
     }
 
-    /// Whether the others hear this frame.
-    fn passes(&mut self, frame: &[u8]) -> bool {
+    fn way(&mut self, frame: &[u8]) -> Way {
         let of_station = frame.len() > 26 && frame[0] & 0x0c == 8 && frame[10..16] == self.station;
         if !of_station {
-            return true;
+            return THROUGH;
         }
+        let content = content(frame);
         if frame[1] & 0x40 != 0 {
-            let copy = |first: &First| frame.len() == first.length + CCMP;
-            if self.first.as_ref().is_some_and(copy) {
-                self.seen.encrypted += 1;
-            }
-            return true;
+            // Nothing else that is sent here has this length.
+            let copy = |first: &First| content.len() == first.length + CCMP;
+            return if self.first.as_ref().is_some_and(copy) {
+                self.encrypted()
+            } else {
+                THROUGH
+            };
         }
-        let Some(key_frame) = fourth(frame) else {
-            return true;
+        let key_frame = match content.strip_prefix(&LINK_HEADER) {
+            Some(key_frame) if key_frame.len() >= 99 => key_frame,
+            _ => return THROUGH,
         };
+        if key_frame[9..17] == COUNTER {
+            self.seen.plain_seconds += 1;
+            return LOST;
+        }
+        if !is_fourth(key_frame) {
+            return THROUGH;
+        }
         if self.first.is_none() {
             self.first = Some(First {
                 to: frame[4..10].try_into().expect("6 bytes"),
                 key_frame: key_frame.to_vec(),
-                length: frame.len(),
+                length: content.len(),
             });
         }
-        let count = if self.seen.encrypted == 0 {
+        let count = if self.fate != Fate::FirstLost {
+            &mut self.seen.passed
+        } else if self.seen.encrypted == 0 {
             &mut self.seen.lost
         } else if self.seen.lost_after == 0 {
             &mut self.seen.lost_after
         } else {
-            self.seen.passed += 1;
-            return true;
+            &mut self.seen.passed
         };
         *count += 1;
-        false
+        if self.seen.passed == 0 {
+            LOST
+        } else {
+            THROUGH
+        }
+    }
+
+    /// An encrypted fourth message.
+    fn encrypted(&mut self) -> Way {
+        if self.fate == Fate::FirstLost {
+            self.seen.encrypted += 1;
+            return THROUGH;
+        }
+        self.seen.rekeys += 1;
+        match self.fate {
+            _ if self.seen.rekeys > 1 => THROUGH,
+            Fate::RekeyUnacknowledged => (true, false),
+            Fate::RekeyLostUnnoticed => (false, true),
+            _ => LOST,
+        }
+    }
+
+    /// Have a radio hear a frame.
+    fn deliver(&self, name: &Mac, frame: &[u8]) {
+        let attributes = Attributes::new()
+            .bytes(ATTRIBUTE_RECEIVER, name)
+            .bytes(ATTRIBUTE_FRAME, frame)
+            .u32(ATTRIBUTE_RATE, 0)
+            .u32(ATTRIBUTE_SIGNAL, SIGNAL.cast_unsigned())
+            .u32(ATTRIBUTE_FREQUENCY, self.frequency);
+        // A radio that is off or on another channel does not take it.
+        let _ = self.send(FRAME, 0, &attributes);
     }
 
     fn frame(&mut self, body: &[u8]) -> Option<()> {
         let transmitter = get(body, ATTRIBUTE_TRANSMITTER)?;
         let frame = get(body, ATTRIBUTE_FRAME)?;
-        let frequency = get_u32(body, ATTRIBUTE_FREQUENCY)?;
+        self.frequency = get_u32(body, ATTRIBUTE_FREQUENCY)?;
         let flags = get_u32(body, ATTRIBUTE_FLAGS)?;
-        let passes = self.passes(frame);
-        if passes {
+        let (heard, acknowledged) = self.way(frame);
+        if heard {
             for name in self.radios.iter().map(radio) {
-                if name == transmitter {
-                    continue;
+                if name != transmitter {
+                    self.deliver(&name, frame);
                 }
-                let attributes = Attributes::new()
-                    .bytes(ATTRIBUTE_RECEIVER, &name)
-                    .bytes(ATTRIBUTE_FRAME, frame)
-                    .u32(ATTRIBUTE_RATE, 0)
-                    .u32(ATTRIBUTE_SIGNAL, SIGNAL.cast_unsigned())
-                    .u32(ATTRIBUTE_FREQUENCY, frequency);
-                // A radio that is off or on another channel does not take it.
-                let _ = self.send(FRAME, 0, &attributes);
             }
         }
-        // A frame for one radio is acknowledged, if it got there.
+        // Only a frame for one radio is acknowledged.
         let one = frame.get(4)? & 1 == 0;
-        let result = if passes && one { ACKNOWLEDGED } else { 0 };
+        let result = if acknowledged && one { ACKNOWLEDGED } else { 0 };
         let attributes = Attributes::new()
             .bytes(ATTRIBUTE_TRANSMITTER, transmitter)
             .u32(ATTRIBUTE_FLAGS, flags | result)
@@ -205,12 +292,18 @@ impl Medium {
                         self.frame(&message.payload[4..]);
                     }
                 }
-            } else if let (Some(first), 0) = (&self.first, self.seen.encrypted) {
-                // The lost message once more, as an ordinary packet: as soon as the daemon
-                // has installed the pairwise key, the kernel encrypts it.
-                voice
-                    .send(&first.to, &first.key_frame)
-                    .at("the lost message")?;
+            } else if let (Some(first), Fate::FirstLost) = (&self.first, self.fate) {
+                if self.seen.encrypted == 0 {
+                    // The lost message once more, as an ordinary packet: as soon as the
+                    // daemon has installed the pairwise key, the kernel encrypts it.
+                    voice
+                        .send(&first.to, &first.key_frame)
+                        .at("the lost message")?;
+                } else if !self.started_over {
+                    // Then a first message, as of an access point that starts over.
+                    self.deliver(&radio(&self.station), &first_message(&self.station, first));
+                    self.started_over = true;
+                }
             }
         }
         Ok(self.seen)
@@ -218,11 +311,9 @@ impl Medium {
 }
 
 impl Air {
-    /// Lose the fourth messages that the station sends, until the access point has got an
-    /// encrypted one and has asked once more after that.
-    ///
-    /// `radios`: the addresses of all, that of the station first.
-    pub fn losing_fourths(station: u32, radios: &[Mac]) -> Result<Self> {
+    /// `station`: the interface whose fourth messages have this fate. `radios`: the
+    /// addresses of all, that of the station first.
+    pub fn new(station: u32, radios: &[Mac], fate: Fate) -> Result<Self> {
         let mut requests = Socket::open(libc::NETLINK_GENERIC).at("netlink")?;
         let medium = Medium {
             socket: Socket::events(libc::NETLINK_GENERIC).at("netlink")?,
@@ -231,7 +322,10 @@ impl Air {
                 .number,
             station: radios[0],
             radios: radios.to_vec(),
+            fate,
             first: None,
+            frequency: 0,
+            started_over: false,
             seen: Seen::default(),
         };
         let voice = PacketSocket::open(station).at("a packet socket")?;

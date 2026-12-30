@@ -1,7 +1,7 @@
 //! The checks themselves, one after the other on the same radios.
 
 use crate::access_point::AccessPoint;
-use crate::air::Air;
+use crate::air::{Air, Fate};
 use crate::serve::{BROADCAST_PORT, ECHO_PORT, GATEWAY, STATION};
 use crate::{Context, Result};
 use serde_json::json;
@@ -510,7 +510,7 @@ fn hidden(lab: &mut Lab) -> Result<()> {
 fn lost_fourth(lab: &mut Lab) -> Result<()> {
     for (ssid, lines, akm) in [("lab-wpa2", WPA2, AKM_PSK), ("lab-wpa3", WPA3, AKM_SAE)] {
         lab.points[0].start(ssid, lines)?;
-        let air = Air::losing_fourths(lab.station, &lab.radios)?;
+        let air = Air::new(lab.station, &lab.radios, Fate::FirstLost)?;
         let result = join(ssid, PASSWORD);
         let seen = air.end()?;
         println!("{ssid}: {seen:?}");
@@ -520,6 +520,8 @@ fn lost_fourth(lab: &mut Lab) -> Result<()> {
             seen.lost > 0 && seen.encrypted > 0 && seen.lost_after > 0 && seen.passed > 0,
             || format!("{seen:?}"),
         )?;
+        // One that starts over instead can read our answer as well.
+        ensure(seen.plain_seconds == 1, || format!("{seen:?}"))?;
         // And it was all one connection, not a second try.
         let log = lab.points[0].log();
         let count = |words: &str| log.matches(words).count();
@@ -528,6 +530,51 @@ fn lost_fourth(lab: &mut Lab) -> Result<()> {
             || "not joined at the first try".into(),
         )?;
         lab.joined(ssid, Some(akm))?;
+        forget_all()?;
+    }
+    Ok(())
+}
+
+/// The fourth message of a handshake for a new key is lost, or its acknowledgement is, and
+/// the connection goes on.
+fn lost_rekey(lab: &mut Lab) -> Result<()> {
+    for (fate, ssid, lines, akm) in [
+        (Fate::RekeyLost, "lab-wpa2", WPA2, AKM_PSK),
+        (Fate::RekeyLost, "lab-wpa3", WPA3, AKM_SAE),
+        (Fate::RekeyUnacknowledged, "lab-wpa2", WPA2, AKM_PSK),
+        (Fate::RekeyUnacknowledged, "lab-wpa3", WPA3, AKM_SAE),
+        // So it goes when the new key is taken at once: this shows that the loss counts.
+        (Fate::RekeyLostUnnoticed, "lab-wpa2", WPA2, AKM_PSK),
+    ] {
+        lab.points[0].start(ssid, &format!("{lines}\nwpa_ptk_rekey=5"))?;
+        let air = Air::new(lab.station, &lab.radios, fate)?;
+        let point = &lab.points[0];
+        let count = |words: &str| point.log().matches(words).count();
+        let result = join(ssid, PASSWORD).and_then(|_| {
+            let end = Instant::now() + Duration::from_secs(40);
+            let (words, times) = if fate == Fate::RekeyLostUnnoticed {
+                ("associated (aid", 2)
+            } else {
+                // The first key, the one after the loss, and one more.
+                ("pairwise key handshake completed", 3)
+            };
+            while count(words) < times {
+                ensure(Instant::now() < end, || format!("{fate:?}: no \"{words}\""))?;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Ok(())
+        });
+        let seen = air.end()?;
+        println!("{ssid}, {fate:?}: {seen:?}");
+        result?;
+        ensure(seen.rekeys > 0, || format!("{seen:?}"))?;
+        if fate != Fate::RekeyLostUnnoticed {
+            ensure(
+                count("associated (aid") == 1 && count("AP-STA-DISCONNECTED") == 0,
+                || format!("{fate:?}: the connection ended"),
+            )?;
+            lab.joined(ssid, Some(akm))?;
+        }
         forget_all()?;
     }
     Ok(())
@@ -791,7 +838,7 @@ fn priority(lab: &mut Lab) -> Result<()> {
 pub fn first_boot() -> Result<bool> {
     let mut lab = Lab::new()?;
     lab.start_daemon(&[])?;
-    let checks: [(&str, Check); 24] = [
+    let checks: [(&str, Check); 25] = [
         ("scan", scan),
         ("open", open),
         ("wpa2", wpa2),
@@ -807,6 +854,7 @@ pub fn first_boot() -> Result<bool> {
         ("hidden", hidden),
         ("many-hidden", many_hidden),
         ("lost-fourth-message", lost_fourth),
+        ("lost-rekey-message", lost_rekey),
         ("rekey", rekey),
         ("lease-renewal", lease),
         ("roam", roam),

@@ -15,6 +15,7 @@ wpa_supplicant or iwd code. hostapd is used as a binary, in tests only, as the a
 | #14 review finding in the handshake: a repeated key message gets its reply again | done when closed: build and test guest |
 | #16 an access point that changed its name (guest check `many-hidden`) | done when closed: test guest |
 | #17 message 4 of the first handshake, sent again, goes out unencrypted (guest check `lost-fourth-message`) | done when closed: build and test guest |
+| #23 replies lost in a rekey, or when the first handshake starts over (guest check `lost-rekey-message`) | code done; closed after the build and test guest |
 | #11 the group key checked for the 64-digit PSK and hidden networks | done when closed: test guest |
 | #15 review finding in the radio switches: each interface follows its own | done when closed: build and test guest |
 | #2 packaging for Lite and stormdesk | after #1 |
@@ -30,4 +31,4 @@ Steps of #1:
 - [ ] the same disk on skboot1, the pve boot machine: after stormcentral#2541
 - [ ] the Surface Go: needs its Wi-Fi driver and the owner's hands
 
-Gaps left out of #1: #5 (WPA3 on full-MAC drivers), #6 (802.11r), #7 (Enhanced Open). Open beside it: #9 (RUSTSEC-2026-0387, p256 0.14), #10 (Transition Disable KDE), #18 (old names of an access point), #23 (replies lost in a rekey).
+Gaps left out of #1: #5 (WPA3 on full-MAC drivers), #6 (802.11r), #7 (Enhanced Open). Open beside it: #9 (RUSTSEC-2026-0387, p256 0.14), #10 (Transition Disable KDE), #18 (old names of an access point).
