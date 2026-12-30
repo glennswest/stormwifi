@@ -690,21 +690,25 @@ mod tests {
     }
 
     #[test]
-    fn the_socket_is_for_root_and_the_group() {
+    fn the_socket_is_for_those_that_it_should_be_for() {
         let directory = std::env::temp_dir().join(format!("sw-{}", std::process::id()));
         let path = directory.join("s.sock");
         let mode = || fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        let first = listen(&path, None).unwrap();
+        let first = listen(&path, None, 0o600).unwrap();
         assert_eq!(mode(), 0o600);
         assert_eq!(
-            listen(&path, None).unwrap_err().kind(),
+            listen(&path, None, 0o600).unwrap_err().kind(),
             io::ErrorKind::AddrInUse
         );
         drop(first);
         // SAFETY: getgid takes nothing and cannot fail.
         let group = unsafe { libc::getgid() };
-        let _second = listen(&path, Some(group)).unwrap();
+        let second = listen(&path, Some(group), 0o660).unwrap();
         assert_eq!(mode(), 0o660);
+        drop(second);
+        // Whatever the umask is.
+        let _third = listen(&path, None, 0o666).unwrap();
+        assert_eq!(mode(), 0o666);
         fs::remove_dir_all(&directory).unwrap();
     }
 }
