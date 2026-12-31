@@ -37,17 +37,17 @@ name = "stormwifi"
 path = "src/bin/stormwifi.rs"
 
 [dependencies]
-aes = "0.8"
-aes-kw = { version = "0.2", features = ["alloc"] }
-cmac = "0.7"
-hmac = "0.12"
+aes = "0.9"
+aes-kw = "0.3"
+cmac = "0.8"
+hmac = "0.13"
 libc.workspace = true
-p256 = { version = "0.13", default-features = false, features = ["arithmetic", "hash2curve"] }
-pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+p256 = { version = "0.14", default-features = false, features = ["arithmetic", "hash2curve"] }
+pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
 serde.workspace = true
 serde_json.workspace = true
-sha1 = "0.10"
-sha2 = "0.10"
+sha1 = "0.11"
+sha2 = "0.11"
 subtle = "2"
 zeroize = "1"
 

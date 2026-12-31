@@ -1,8 +1,8 @@
 //! The key derivations and integrity codes of IEEE 802.11, 12.7.
 
-use aes_kw::KekAes128;
+use aes_kw::{KwAes128, IV_LEN};
 use cmac::Cmac;
-use hmac::{Hmac, Mac as _};
+use hmac::{Hmac, KeyInit, Mac};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -19,7 +19,7 @@ pub fn sha256(parts: &[&[u8]]) -> [u8; 32] {
 
 /// HMAC-SHA-256 over the parts, one after the other.
 pub fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
-    let mut mac = <Hmac<Sha256> as hmac::Mac>::new_from_slice(key).expect("HMAC takes any key");
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC takes any key");
     for part in parts {
         mac.update(part);
     }
@@ -28,7 +28,7 @@ pub fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
 
 /// HMAC-SHA-1 over the parts, one after the other.
 pub fn hmac_sha1(key: &[u8], parts: &[&[u8]]) -> [u8; 20] {
-    let mut mac = <Hmac<Sha1> as hmac::Mac>::new_from_slice(key).expect("HMAC takes any key");
+    let mut mac = Hmac::<Sha1>::new_from_slice(key).expect("HMAC takes any key");
     for part in parts {
         mac.update(part);
     }
@@ -37,7 +37,7 @@ pub fn hmac_sha1(key: &[u8], parts: &[&[u8]]) -> [u8; 20] {
 
 /// AES-128-CMAC.
 pub fn aes_cmac(key: &[u8; 16], data: &[u8]) -> [u8; 16] {
-    let mut mac = <Cmac<aes::Aes128> as cmac::Mac>::new_from_slice(key).expect("a key of 16 bytes");
+    let mut mac = Cmac::<aes::Aes128>::new(key.into());
     mac.update(data);
     mac.finalize().into_bytes().into()
 }
@@ -106,15 +106,16 @@ pub fn is_raw_psk(password: &str) -> bool {
 
 /// AES key wrap of RFC 3394; `data` is a multiple of 8 bytes.
 pub fn wrap(kek: &[u8; 16], data: &[u8]) -> Option<Vec<u8>> {
-    KekAes128::from(*kek).wrap_vec(data).ok()
+    let mut out = vec![0; data.len() + IV_LEN];
+    KwAes128::new(kek.into()).wrap_key(data, &mut out).ok()?;
+    Some(out)
 }
 
 /// The reverse of [`wrap`], or `None` if the data was not wrapped with this key.
 pub fn unwrap(kek: &[u8; 16], data: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
-    KekAes128::from(*kek)
-        .unwrap_vec(data)
-        .ok()
-        .map(Zeroizing::new)
+    let mut out = Zeroizing::new(vec![0; data.len().checked_sub(IV_LEN)?]);
+    KwAes128::new(kek.into()).unwrap_key(data, &mut out).ok()?;
+    Some(out)
 }
 
 /// Compare without telling by the time taken where they differ.
@@ -169,5 +170,10 @@ mod tests {
         );
         assert_eq!(unwrap(&kek, &wrapped).unwrap().to_vec(), data);
         assert!(unwrap(&[1; 16], &wrapped).is_none());
+        // Lengths that no wrapped data has.
+        for length in [0, 7, 9, wrapped.len() - 1] {
+            assert!(unwrap(&kek, &wrapped[..length]).is_none());
+        }
+        assert!(wrap(&kek, &data[..15]).is_none());
     }
 }

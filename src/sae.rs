@@ -4,15 +4,20 @@
 use crate::crypto::{hkdf_expand, hmac_sha256, kdf_sha256, same};
 use crate::ie::EXTENDED;
 use crate::{sys, Mac};
+use p256::elliptic_curve::array::Array;
 use p256::elliptic_curve::bigint::{ArrayEncoding, U256};
+use p256::elliptic_curve::consts::U48;
 use p256::elliptic_curve::group::Group;
-use p256::elliptic_curve::hash2curve::{FromOkm, GroupDigest, MapToCurve};
+use p256::elliptic_curve::ops::Reduce;
 use p256::elliptic_curve::point::{AffineCoordinates, DecompressPoint};
-use p256::elliptic_curve::sec1::{FromEncodedPoint, ToEncodedPoint};
 use p256::elliptic_curve::PrimeField;
-use p256::{AffinePoint, EncodedPoint, FieldBytes, NistP256, ProjectivePoint, Scalar};
+use p256::hash2curve::MapToCurve;
+use p256::{AffinePoint, FieldBytes, NistP256, ProjectivePoint, Scalar};
 use subtle::{Choice, ConditionallySelectable};
 use zeroize::Zeroizing;
+
+/// So many bytes that what is left after the reduction is as good as evenly spread.
+type Wide = Array<u8, U48>;
 
 const GROUP: u16 = 19;
 /// The prime of the curve.
@@ -80,8 +85,8 @@ fn hunt(password: &[u8], one: &Mac, other: &Mac) -> Option<ProjectivePoint> {
         let seed = Zeroizing::new(hmac_sha256(&addresses, &[password, &[counter]]));
         let value = kdf_sha256(&seed[..], "SAE Hunting and Pecking", &PRIME, 32);
         // No point for a value that is not below the prime, or is not on the curve.
-        let point =
-            AffinePoint::decompress(FieldBytes::from_slice(&value), Choice::from(seed[31] & 1));
+        let value = <&FieldBytes>::try_from(&value[..]).expect("32 bytes");
+        let point = AffinePoint::decompress(value, Choice::from(seed[31] & 1));
         let usable = point.is_some();
         let point = point.unwrap_or(AffinePoint::GENERATOR);
         element = AffinePoint::conditional_select(&element, &point, usable & !found);
@@ -96,10 +101,8 @@ fn password_token(ssid: &[u8], password: &[u8]) -> ProjectivePoint {
     let seed = Zeroizing::new(hmac_sha256(ssid, &[password]));
     let part = |label: &str| {
         let value = hkdf_expand(&seed[..], label.as_bytes(), 48);
-        <NistP256 as GroupDigest>::FieldElement::from_okm(
-            p256::elliptic_curve::generic_array::GenericArray::from_slice(&value),
-        )
-        .map_to_curve()
+        let value = <&Wide>::try_from(&value[..]).expect("48 bytes");
+        NistP256::map_to_curve(Reduce::reduce(value))
     };
     part("SAE Hash to Element u1 P1") + part("SAE Hash to Element u2 P2")
 }
@@ -107,21 +110,24 @@ fn password_token(ssid: &[u8], password: &[u8]) -> ProjectivePoint {
 /// The password element by hashing, 12.4.4.2.3.
 fn hash_to_element(ssid: &[u8], password: &[u8], one: &Mac, other: &Mac) -> ProjectivePoint {
     let value = U256::from_be_slice(&hmac_sha256(&[0; 32], &[&ordered(one, other)]));
-    // The order is above 2^255, so taking it off once is the whole reduction.
-    let (less, borrow) = value.sbb(&ORDER_LESS_ONE, p256::elliptic_curve::bigint::Limb::ZERO);
-    let below = Choice::from((borrow.0 & 1) as u8);
-    let value = U256::conditional_select(&less, &value, below).wrapping_add(&U256::ONE);
-    password_token(ssid, password)
-        * scalar(&value.to_be_byte_array().into()).expect("below the order")
+    // The order is above 2^255, so taking it off once is the whole reduction. The addresses
+    // are no secret, so the time may depend on them.
+    let value = if value < ORDER_LESS_ONE {
+        value
+    } else {
+        value.wrapping_sub(&ORDER_LESS_ONE)
+    };
+    let value = value.wrapping_add(&U256::ONE).to_be_byte_array();
+    password_token(ssid, password) * scalar(&value.into()).expect("below the order")
 }
 
 fn scalar(bytes: &[u8; 32]) -> Option<Scalar> {
-    Option::from(Scalar::from_repr(*FieldBytes::from_slice(bytes)))
+    Option::from(Scalar::from_repr((*bytes).into()))
 }
 
 pub(crate) fn random_scalar() -> Scalar {
     loop {
-        let value = Scalar::from_okm(&sys::random::<48>().into());
+        let value = Scalar::reduce(&Wide::from(sys::random::<48>()));
         if value != Scalar::ZERO && value != Scalar::ONE {
             return value;
         }
@@ -129,16 +135,19 @@ pub(crate) fn random_scalar() -> Scalar {
 }
 
 pub(crate) fn coordinates(point: &ProjectivePoint) -> [u8; 64] {
-    let encoded = point.to_affine().to_encoded_point(false);
-    encoded.as_bytes()[1..].try_into().expect("two coordinates")
+    let point = point.to_affine();
+    let mut out = [0; 64];
+    out[..32].copy_from_slice(&point.x());
+    out[32..].copy_from_slice(&point.y());
+    out
 }
 
 fn point(bytes: &[u8; 64]) -> Option<ProjectivePoint> {
-    let mut encoded = [4; 65];
-    encoded[1..].copy_from_slice(bytes);
-    let encoded = EncodedPoint::from_bytes(encoded).ok()?;
-    // This checks that it is on the curve.
-    Option::from(ProjectivePoint::from_encoded_point(&encoded))
+    let half = |part: &[u8]| FieldBytes::try_from(part).expect("32 bytes");
+    // This checks that both are below the prime, and that the point is on the curve.
+    let point: Option<AffinePoint> =
+        AffinePoint::from_coordinates(&half(&bytes[..32]), &half(&bytes[32..])).into();
+    point.map(ProjectivePoint::from)
 }
 
 impl Sae {
@@ -441,6 +450,9 @@ mod tests {
         zero[2..34].fill(0);
         let mut too_big = good.clone();
         too_big[2..34].fill(0xff);
+        // The other scalar is right, and one coordinate is not below the prime.
+        let mut above_the_prime = good.clone();
+        above_the_prime[34..66].fill(0xff);
         let mut other_group = good.clone();
         other_group[0] = 20;
         for bad in [
@@ -448,6 +460,7 @@ mod tests {
             &off_the_curve,
             &zero,
             &too_big,
+            &above_the_prime,
             &other_group,
             &good[..97].to_vec(),
             &Vec::new(),
@@ -482,6 +495,15 @@ mod tests {
         assert_eq!(message[102..], [255, 4, 93, 7, 8, 9]);
         assert_eq!(hashed.token(&[19, 0, 7, 8, 9]), Err(SaeError::Malformed));
         assert_eq!(hunted.token(&[19]), Err(SaeError::Malformed));
+    }
+
+    #[test]
+    fn addition_of_scalars_goes_around_at_the_order() {
+        let last = scalar(&ORDER_LESS_ONE.to_be_byte_array().into()).unwrap();
+        assert_eq!(last + Scalar::ONE, Scalar::ZERO);
+        assert_eq!(last + last + Scalar::from(2u64), Scalar::ZERO);
+        let order = ORDER_LESS_ONE.wrapping_add(&U256::ONE);
+        assert!(scalar(&order.to_be_byte_array().into()).is_none());
     }
 
     #[test]

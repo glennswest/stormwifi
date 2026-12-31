@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### 2026-12-31
+- **fix:** the arithmetic of WPA3 and Enhanced Open uses `p256` 0.14 with `crypto-bigint` 0.7.12, which has the fix for RUSTSEC-2026-0387: with 0.5.5, the time that adding two secret numbers took could depend on them. No leak was measured. The other crates of the family moved along: `sha1`, `sha2`, `hmac`, `cmac`, `aes`, `aes-kw`, `pbkdf2` (#9).
 - **feat:** Enhanced Open (OWE), with group 19. A network that is there open and encrypted (transition mode) is one in the list, and is joined by its encrypted half only. A stored open network is joined by Enhanced Open where that is there (#7).
 - **feat:** fast transition between access points (802.11r) with FT-PSK and FT-SAE, over the air: the new keys come from the first join, without SAE and without a 4-way handshake. If it does not work, the access point is joined in full. A network that has only these kinds is joined now (#6).
 - **test:** the guest checks `fast-transition` and `fast-transition-refused`. Its access points have bridges, and a wire on which they ask each other for keys (#6).

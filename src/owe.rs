@@ -57,7 +57,7 @@ impl Exchange {
         // This checks that it is on the curve. Either of the two points does: what they
         // give differs in the coordinate that is not used.
         let point: Option<AffinePoint> =
-            AffinePoint::decompress(FieldBytes::from_slice(&peer), Choice::from(0)).into();
+            AffinePoint::decompress(&FieldBytes::from(peer), Choice::from(0)).into();
         let shared = (ProjectivePoint::from(point?) * self.secret).to_affine();
         let shared = Zeroizing::new(<[u8; 32]>::from(shared.x()));
         let salt = [&self.own[..], &peer, &GROUP].concat();
@@ -73,7 +73,7 @@ mod tests {
     use p256::elliptic_curve::PrimeField;
 
     fn side(octet: u8) -> Exchange {
-        let secret = Scalar::from_repr(*FieldBytes::from_slice(&[octet; 32]));
+        let secret = Scalar::from_repr([octet; 32].into());
         Exchange::with(Option::from(secret).unwrap())
     }
 

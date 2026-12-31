@@ -140,5 +140,5 @@ tests, as the access point.
 ## What is absent
 
 Enterprise networks are to be an issue of their own.
-Enhanced Open has no groups but 19, and no cached keys. Also open: the WPA3 Transition Disable KDE is ignored (#10), and SAE's `crypto-bigint`
-(via `p256` 0.13) has RUSTSEC-2026-0387 (#9).
+Enhanced Open has no groups but 19, and no cached keys. Also open: the WPA3 Transition Disable
+KDE is ignored (#10).
