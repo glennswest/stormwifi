@@ -21,18 +21,18 @@ wpa_supplicant or iwd code. hostapd is used as a binary, in tests only, as the a
 | #21 the stored-network file: documented, written by hand, joined at boot (guest checks `network-file`, `network-file-after-restart`) | done when closed: build, test guest, skboot1 |
 | #2 packaging for Lite and stormdesk | in progress, steps below |
 | #24 the Surface Go: scan, WPA2, WPA3, DHCP, restart | after #2 and stormkernel-wifi#44; needs hands on the machine |
-| #3 Wi-Fi settings page, airplane mode (guest checks `settings-page`, `airplane-mode`) | code written, to be built; the window of Settings waits for stormsettings#1 |
+| #3 Wi-Fi settings page, airplane mode (guest checks `settings-page`, `airplane-mode`) | built, and passed in the test guest (sc-build-28891d9a2f); the window of Settings waits for stormsettings#1 |
 | #4 top-bar Wi-Fi icon | waits for stormdesk#149: the applet slot has no host, menu, text field or way to a socket |
 | #20 a firewall zone for a stored network | open |
 | #22 what the test guest cannot do | in part: it can lose frames (#17, #23) |
 
 Steps of #2:
 
-- [ ] `--wait-for-card`: no socket and no work until there is a Wi-Fi card (`src/card.rs`)
-- [ ] who may do what: root and `wheel` all, a person signed in at the screen only what is theirs (`src/access.rs`, docs/api.md)
-- [ ] the radio switch as it was left, once after each boot (`src/radio.rs`)
-- [ ] the package: static programs on stormrt, the unit for rustysd (`deploy/build-rpm.sh`)
-- [ ] the test guest runs the programs of the package, and the unit with rustysd (guest check `service`)
+- [x] `--wait-for-card`: no socket and no work until there is a Wi-Fi card (`src/card.rs`)
+- [x] who may do what: root and `wheel` all, a person signed in at the screen only what is theirs (`src/access.rs`, docs/api.md)
+- [x] the radio switch as it was left, once after each boot (`src/radio.rs`)
+- [x] the package: static programs on stormrt, the unit for rustysd (`deploy/build-rpm.sh`)
+- [x] the test guest runs the programs of the package, and the unit with rustysd (guest check `service`)
 - [ ] build, test guest, skboot1; then the tag that stormcos-lite pins
 - [x] the issue on stormcos-lite (stormcos-lite#103): the package in its desktop image, and its `network-watch` keeps off Wi-Fi interfaces
 - [ ] an upload token of our own for forge's `appstream`: asked of the master on 2026-12-30; `deploy/publish-rpm.sh` uses it
