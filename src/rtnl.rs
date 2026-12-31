@@ -24,6 +24,11 @@ pub struct Route {
 }
 
 impl Route {
+    #[cfg(test)]
+    pub fn over(socket: Socket) -> Self {
+        Self { socket }
+    }
+
     pub fn open() -> io::Result<Self> {
         Ok(Self {
             socket: Socket::open(libc::NETLINK_ROUTE)?,

@@ -31,7 +31,16 @@ switches, signals and clients, and for the next deadline of an interface.
    A stored network never goes down to a weaker kind.
 2. The daemon has the kernel authenticate, for WPA3 with the SAE messages it makes, and
    then associate. If the driver does both by itself, or `--driver-joins` is given, it has
-   the kernel do it in one step. WPA3 is not possible then.
+   the kernel do it in one step (`CONNECT`). For WPA3 there are then two ways:
+   - A driver with `SAE_OFFLOAD` gets the password, does SAE and the 4-way handshake itself,
+     and says when it is done (`PORT_AUTHORIZED`). It may also change the access point by
+     itself.
+   - Any other driver that has SAE asks for the authentication (`EXTERNAL_AUTH`). The daemon
+     exchanges the SAE messages as whole frames, sends one again after a second without an
+     answer, and tells the driver the result. The driver associates, and step 3 follows.
+
+   With `--driver-joins` on a card that leaves the steps to us, WPA3 is possible only with
+   `SAE_OFFLOAD`: the kernel takes the steps itself then and asks nobody.
 3. The 4-way handshake runs over a packet socket, and the keys go into the kernel. A key is
    installed once, also when the access point repeats its message. A message that comes
    again with the same replay counter and a right MIC gets the same reply once more; an
@@ -69,6 +78,8 @@ request said in `/var/lib/stormwifi/radio`, with the number of the boot, and app
 after another boot. What another program switches after that stays.
 
 With `--wait-for-card` it sleeps until the kernel has a radio, as nl80211 may not be there before.
+It asks nl80211 for its radios, and not `/sys`, where StormKernel shows none. It asks only when
+the family is there, so that looking does not load the kernel's Wi-Fi modules.
 It hears of devices from the kernel (`NETLINK_KOBJECT_UEVENT`) and looks by itself every 5 seconds.
 
 If a connection ends, it scans and joins again. The address stays for 30 seconds, for a

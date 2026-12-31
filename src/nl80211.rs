@@ -28,8 +28,12 @@ pub mod command {
     pub const CONNECT: u8 = 46;
     pub const ROAM: u8 = 47;
     pub const DISCONNECT: u8 = 48;
+    pub const REGISTER_FRAME: u8 = 58;
+    pub const FRAME: u8 = 59;
     pub const SET_CQM: u8 = 63;
     pub const NOTIFY_CQM: u8 = 64;
+    pub const PORT_AUTHORIZED: u8 = 125;
+    pub const EXTERNAL_AUTH: u8 = 127;
     pub const CONTROL_PORT_FRAME: u8 = 129;
     pub const CONTROL_PORT_FRAME_TX_STATUS: u8 = 139;
 }
@@ -64,9 +68,12 @@ mod attribute {
     pub const AKM_SUITES: u16 = 76;
     pub const PREVIOUS_BSSID: u16 = 79;
     pub const KEY: u16 = 80;
+    pub const PMKID: u16 = 85;
+    pub const FRAME_MATCH: u16 = 91;
     pub const ACK: u16 = 92;
     pub const CQM: u16 = 94;
     pub const LOCAL_STATE_CHANGE: u16 = 95;
+    pub const FRAME_TYPE: u16 = 101;
     pub const CONTROL_PORT_ETHERTYPE: u16 = 102;
     pub const CONTROL_PORT_NO_ENCRYPT: u16 = 103;
     pub const DONT_WAIT_FOR_ACK: u16 = 142;
@@ -76,15 +83,30 @@ mod attribute {
     pub const SPLIT_WIPHY_DUMP: u16 = 174;
     pub const SOCKET_OWNER: u16 = 204;
     pub const EXTENDED_FEATURES: u16 = 217;
+    pub const BSSID: u16 = 245;
+    pub const EXTERNAL_AUTH_ACTION: u16 = 260;
+    pub const EXTERNAL_AUTH_SUPPORT: u16 = 261;
+    pub const SAE_PASSWORD: u16 = 277;
+    pub const SAE_PWE: u16 = 298;
 }
 
 const STATION_TYPE: u32 = 2;
 const FEATURE_SAE: u32 = 1 << 5;
 /// Numbers of bits, in the list of the extended features.
 const EXTENDED_CONTROL_PORT: usize = 26;
+const EXTENDED_SAE_OFFLOAD: usize = 38;
 const EXTENDED_CONTROL_PORT_STATUS: usize = 48;
 const AUTH_OPEN: u32 = 0;
 const AUTH_SAE: u32 = 4;
+/// The only ways to the password element that are allowed, enum nl80211_sae_pwe_mechanism.
+const PWE_HUNTING: u8 = 1;
+const PWE_HASHED: u8 = 2;
+/// The frame control field of an Authentication frame.
+const AUTHENTICATION_FRAME: u16 = 0xb0;
+/// Its algorithm number for SAE.
+pub const ALGORITHM_SAE: u16 = 3;
+/// enum nl80211_external_auth_action.
+pub const EXTERNAL_START: u32 = 0;
 const SCAN_FLUSH: u32 = 1 << 1;
 const FLAG_AUTHORIZED: u32 = 1 << 1;
 
@@ -98,6 +120,19 @@ pub struct Card {
     pub plain_key_frames: bool,
     /// And the card tells whether they arrived.
     pub reports_key_frames: bool,
+    /// The driver does SAE and the handshake after it, from the password.
+    pub sae_offload: bool,
+}
+
+/// Who does SAE.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaeBy {
+    /// We do, and the kernel sends each message (`AUTHENTICATE`).
+    Steps,
+    /// The driver, which also makes the keys.
+    Driver,
+    /// The driver joins, and asks us for this part of it (`EXTERNAL_AUTH`).
+    External,
 }
 
 impl Card {
@@ -105,6 +140,18 @@ impl Card {
     /// the driver does both.
     pub fn takes_steps(&self) -> bool {
         self.commands.contains(&u32::from(command::AUTHENTICATE))
+    }
+
+    /// None: WPA3 is not possible. `driver_joins`: the driver is to take the steps, even
+    /// if it would leave them to us.
+    pub fn sae_by(&self, driver_joins: bool) -> Option<SaeBy> {
+        match (self.takes_steps(), driver_joins) {
+            (true, false) => self.abilities.sae.then_some(SaeBy::Steps),
+            _ if self.sae_offload => Some(SaeBy::Driver),
+            // The kernel then takes the steps itself, and asks nobody.
+            (true, true) => None,
+            (false, _) => self.abilities.sae.then_some(SaeBy::External),
+        }
     }
 }
 
@@ -148,6 +195,9 @@ pub struct Event {
     pub weak_signal: bool,
     /// The access point acknowledged the frame, which is one of ours.
     pub acknowledged: bool,
+    /// What the driver wants of us in `EXTERNAL_AUTH`, and for which access point.
+    pub action: Option<u32>,
+    pub bssid: Option<Mac>,
 }
 
 impl Event {
@@ -164,6 +214,8 @@ impl Event {
             reason: get_u16(body, attribute::REASON),
             weak_signal: threshold == Some(0),
             acknowledged: get(body, attribute::ACK).is_some(),
+            action: get_u32(body, attribute::EXTERNAL_AUTH_ACTION),
+            bssid: get(body, attribute::BSSID).and_then(|mac| mac.try_into().ok()),
         })
     }
 
@@ -222,6 +274,28 @@ impl Join<'_> {
             .u32(attribute::FREQUENCY, self.bss.frequency)
     }
 
+    /// For `CONNECT`. `password`: for a driver that does SAE.
+    fn in_one_step(&self, sae: Option<SaeBy>, password: &str) -> Attributes {
+        let all = self.with_security(true);
+        let Some(by) = sae else {
+            return all.u32(attribute::AUTH_TYPE, AUTH_OPEN);
+        };
+        // The other way than the access point's would be a downgrade.
+        let element = if self.plan.hashed {
+            PWE_HASHED
+        } else {
+            PWE_HUNTING
+        };
+        let all = all
+            .u32(attribute::AUTH_TYPE, AUTH_SAE)
+            .u8(attribute::SAE_PWE, element);
+        if by == SaeBy::Driver {
+            all.bytes(attribute::SAE_PASSWORD, password.as_bytes())
+        } else {
+            all.flag(attribute::EXTERNAL_AUTH_SUPPORT)
+        }
+    }
+
     fn with_security(&self, one_step: bool) -> Attributes {
         let plan = self.plan;
         let mut all = self
@@ -246,11 +320,7 @@ impl Join<'_> {
                 all = all.flag(attribute::PRIVACY);
             }
         }
-        if one_step {
-            all.u32(attribute::AUTH_TYPE, AUTH_OPEN)
-        } else {
-            all
-        }
+        all
     }
 }
 
@@ -274,13 +344,56 @@ impl Wifi {
     }
 
     pub fn events(&self) -> io::Result<Vec<Event>> {
-        Ok(self
-            .events
-            .receive()?
+        Ok(self.parse(&self.events.receive()?))
+    }
+
+    fn parse(&self, messages: &[Message]) -> Vec<Event> {
+        messages
             .iter()
             .filter(|message| message.kind == self.family.number)
             .filter_map(Event::parse)
-            .collect())
+            .collect()
+    }
+
+    /// The socket of the requests. The kernel sends to it what is only for the one who
+    /// asked: `EXTERNAL_AUTH`, and the frames of `register_authentication`.
+    pub fn raw_own(&self) -> std::os::fd::RawFd {
+        self.socket.raw()
+    }
+
+    /// Whether some of those came while we waited for an answer.
+    pub fn has_own_events(&self) -> bool {
+        self.socket.has_unasked()
+    }
+
+    pub fn own_events(&mut self) -> io::Result<Vec<Event>> {
+        let messages = self.socket.unasked()?;
+        Ok(self.parse(&messages))
+    }
+
+    /// Whether the kernel has a radio. Asking does not load its Wi-Fi modules.
+    pub fn has_radio() -> io::Result<bool> {
+        let mut socket = Socket::open(libc::NETLINK_GENERIC)?;
+        if !Family::is_there(&mut socket, "nl80211")? {
+            return Ok(false);
+        }
+        let family = Family::find(&mut socket, "nl80211")?;
+        let request = Attributes::new().flag(attribute::SPLIT_WIPHY_DUMP);
+        let request = generic(command::GET_WIPHY, &request);
+        Ok(!socket.request(family.number, DUMP, &request)?.is_empty())
+    }
+
+    #[cfg(test)]
+    pub fn over(socket: Socket, events: Socket, number: u16) -> Self {
+        let family = Family {
+            number,
+            groups: Vec::new(),
+        };
+        Self {
+            socket,
+            events,
+            family,
+        }
     }
 
     /// The bodies of the answers, from after the header of generic netlink.
@@ -373,9 +486,57 @@ impl Wifi {
         self.tell(command::ASSOCIATE, &join.with_security(false))
     }
 
-    /// Both steps in one, by the driver.
-    pub fn connect(&mut self, join: &Join) -> io::Result<()> {
-        self.tell(command::CONNECT, &join.with_security(true))
+    /// Both steps in one, by the driver. `sae`: for a network with WPA3.
+    pub fn connect(&mut self, join: &Join, sae: Option<SaeBy>, password: &str) -> io::Result<()> {
+        self.tell(command::CONNECT, &join.in_one_step(sae, password))
+    }
+
+    /// Have the Authentication frames of SAE, for a driver that asks us for it.
+    pub fn register_authentication(&mut self, interface: u32) -> io::Result<()> {
+        self.tell(
+            command::REGISTER_FRAME,
+            &on(interface)
+                .u16(attribute::FRAME_TYPE, AUTHENTICATION_FRAME)
+                .bytes(attribute::FRAME_MATCH, &ALGORITHM_SAE.to_le_bytes()),
+        )
+    }
+
+    /// A message of SAE, from its transaction number on, as a whole frame.
+    pub fn send_authentication(
+        &mut self,
+        interface: u32,
+        own: &Mac,
+        bss: &Bss,
+        message: &[u8],
+    ) -> io::Result<()> {
+        self.tell(
+            command::FRAME,
+            &on(interface)
+                .u32(attribute::FREQUENCY, bss.frequency)
+                .bytes(
+                    attribute::FRAME,
+                    &authentication(&bss.bssid, own, &bss.bssid, message),
+                ),
+        )
+    }
+
+    /// Tell the driver how the authentication went that it asked for. With the status 0 it
+    /// goes on to associate.
+    pub fn authentication_done(
+        &mut self,
+        interface: u32,
+        bss: &Bss,
+        status: u16,
+        pmkid: Option<&[u8; 16]>,
+    ) -> io::Result<()> {
+        self.tell(
+            command::EXTERNAL_AUTH,
+            &on(interface)
+                .u16(attribute::STATUS, status)
+                .bytes(attribute::SSID, &bss.ssid)
+                .bytes(attribute::BSSID, &bss.bssid)
+                .maybe(pmkid, |all, pmkid| all.bytes(attribute::PMKID, pmkid)),
+        )
     }
 
     /// Leave, or give up what was begun. The reason 3: the station is leaving.
@@ -484,6 +645,21 @@ impl Wifi {
     }
 }
 
+/// An Authentication frame of SAE, IEEE 802.11-2020 9.3.3.11.
+pub fn authentication(to: &Mac, from: &Mac, bssid: &Mac, message: &[u8]) -> Vec<u8> {
+    let mut frame = AUTHENTICATION_FRAME.to_le_bytes().to_vec();
+    // The duration, which the card fills in.
+    frame.extend_from_slice(&[0; 2]);
+    for address in [to, from, bssid] {
+        frame.extend_from_slice(address);
+    }
+    // The sequence control field, also the card's.
+    frame.extend_from_slice(&[0; 2]);
+    frame.extend_from_slice(&ALGORITHM_SAE.to_le_bytes());
+    frame.extend_from_slice(message);
+    frame
+}
+
 fn key_frame(interface: u32, to: &Mac, frame: &[u8]) -> Attributes {
     on(interface)
         .bytes(attribute::MAC, to)
@@ -524,6 +700,7 @@ fn add_to_card(card: &mut Card, answer: &[u8]) {
                     data.get(bit / 8)
                         .is_some_and(|bits| (bits >> (bit % 8)) & 1 == 1)
                 };
+                card.sae_offload = has(EXTENDED_SAE_OFFLOAD);
                 card.plain_key_frames = has(EXTENDED_CONTROL_PORT);
                 card.reports_key_frames = has(EXTENDED_CONTROL_PORT_STATUS);
             }
@@ -641,6 +818,36 @@ mod tests {
             add_to_card(&mut card, answer.as_slice());
             assert_eq!((card.plain_key_frames, card.reports_key_frames), expected);
         }
+    }
+
+    #[test]
+    fn who_does_sae() {
+        let card = |steps: bool, sae: bool, sae_offload: bool| {
+            let command = if steps {
+                command::AUTHENTICATE
+            } else {
+                command::CONNECT
+            };
+            let features = if sae { FEATURE_SAE } else { 0 };
+            let extended = [0, 0, 0, 0, u8::from(sae_offload) << 6];
+            let mut card = Card::default();
+            let answer = Attributes::new()
+                .nested(
+                    attribute::SUPPORTED_COMMANDS,
+                    Attributes::new().u32(1, command.into()),
+                )
+                .u32(attribute::FEATURE_FLAGS, features)
+                .bytes(attribute::EXTENDED_FEATURES, &extended);
+            add_to_card(&mut card, answer.as_slice());
+            [card.sae_by(false), card.sae_by(true)]
+        };
+        assert_eq!(card(true, true, false), [Some(SaeBy::Steps), None]);
+        assert_eq!(card(true, false, false), [None, None]);
+        assert_eq!(card(false, false, false), [None, None]);
+        assert_eq!(card(false, true, false), [Some(SaeBy::External); 2]);
+        // Then the driver needs nothing more of us.
+        assert_eq!(card(false, true, true), [Some(SaeBy::Driver); 2]);
+        assert_eq!(card(false, false, true), [Some(SaeBy::Driver); 2]);
     }
 
     #[test]

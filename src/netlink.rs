@@ -60,6 +60,13 @@ impl Attributes {
         }
     }
 
+    /// These, and then the others.
+    #[cfg(test)]
+    pub fn and(mut self, others: Self) -> Self {
+        self.0.extend_from_slice(&others.0);
+        self
+    }
+
     pub fn as_slice(&self) -> &[u8] {
         &self.0
     }
@@ -123,7 +130,12 @@ fn messages(mut bytes: &[u8]) -> Vec<Message> {
 pub struct Socket {
     fd: OwnedFd,
     sequence: u32,
+    /// What the kernel sent to this socket by itself while we waited for an answer.
+    unasked: Vec<Message>,
 }
+
+/// More are not kept: something is wrong then, and each step has its time.
+const MOST_UNASKED: usize = 256;
 
 impl Socket {
     /// For requests: it waits for the kernel's answer.
@@ -167,7 +179,11 @@ impl Socket {
                 std::ptr::from_ref(&timeout).cast(),
                 length,
             ))?;
-            Ok(Self { fd, sequence: 0 })
+            Ok(Self {
+                fd,
+                sequence: 0,
+                unasked: Vec::new(),
+            })
         }
     }
 
@@ -245,6 +261,10 @@ impl Socket {
             };
             for message in messages(&buffer[..count]) {
                 if message.sequence != self.sequence {
+                    // Others are late answers to a request that was given up.
+                    if message.sequence == 0 && self.unasked.len() < MOST_UNASKED {
+                        self.unasked.push(message);
+                    }
                     continue;
                 }
                 match message.kind {
@@ -259,6 +279,38 @@ impl Socket {
                     _ => answers.push(message),
                 }
             }
+        }
+    }
+
+    /// Whether something came by itself that `unasked` has not given yet.
+    pub fn has_unasked(&self) -> bool {
+        !self.unasked.is_empty()
+    }
+
+    /// What the kernel sent to this socket by itself. It does not wait.
+    pub fn unasked(&mut self) -> io::Result<Vec<Message>> {
+        let mut buffer = vec![0; BUFFER];
+        loop {
+            // SAFETY: the pointer and the length are of `buffer`.
+            let count = unsafe {
+                libc::recv(
+                    self.fd.as_raw_fd(),
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len(),
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            let Ok(count) = usize::try_from(count) else {
+                let error = io::Error::last_os_error();
+                return match error.kind() {
+                    io::ErrorKind::Interrupted => continue,
+                    io::ErrorKind::WouldBlock => Ok(std::mem::take(&mut self.unasked)),
+                    _ => Err(error),
+                };
+            };
+            let new = messages(&buffer[..count]);
+            self.unasked
+                .extend(new.into_iter().filter(|message| message.sequence == 0));
         }
     }
 
@@ -281,10 +333,21 @@ fn text(data: &[u8]) -> String {
     String::from_utf8_lossy(data.split(|byte| *byte == 0).next().unwrap_or_default()).into_owned()
 }
 
+const CONTROLLER: u16 = 16;
+const GET_FAMILY: u8 = 3;
+
 impl Family {
+    /// Whether the kernel has the family now. Unlike `find` it has no module loaded.
+    pub fn is_there(socket: &mut Socket, name: &str) -> io::Result<bool> {
+        let request = generic(GET_FAMILY, &Attributes::new());
+        let answers = socket.request(CONTROLLER, DUMP, &request)?;
+        Ok(answers.iter().any(|message| {
+            let body = message.payload.get(4..).unwrap_or_default();
+            get(body, 2).is_some_and(|found| text(found) == name)
+        }))
+    }
+
     pub fn find(socket: &mut Socket, name: &str) -> io::Result<Self> {
-        const CONTROLLER: u16 = 16;
-        const GET_FAMILY: u8 = 3;
         let request = generic(
             GET_FAMILY,
             &Attributes::new().bytes(2, format!("{name}\0").as_bytes()),
@@ -317,8 +380,97 @@ pub fn generic(command: u8, attributes: &Attributes) -> Vec<u8> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+    use std::os::unix::net::UnixDatagram;
+    use std::sync::mpsc::{channel, Receiver};
+    use std::time::Duration;
+
+    /// A kernel that a test plays, at the other end of a socket. It says yes to everything.
+    pub struct Kernel {
+        far: UnixDatagram,
+        asked: Receiver<Message>,
+    }
+
+    fn packed(kind: u16, sequence: u32, payload: &[u8]) -> Vec<u8> {
+        let mut out = ((HEADER + payload.len()) as u32).to_ne_bytes().to_vec();
+        out.extend_from_slice(&kind.to_ne_bytes());
+        out.extend_from_slice(&[0; 2]);
+        out.extend_from_slice(&sequence.to_ne_bytes());
+        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    impl Kernel {
+        pub fn new() -> (Socket, Self) {
+            let (near, far) = UnixDatagram::pair().unwrap();
+            let socket = Socket {
+                fd: near.into(),
+                sequence: 0,
+                unasked: Vec::new(),
+            };
+            let (tell, asked) = channel();
+            let server = far.try_clone().unwrap();
+            std::thread::spawn(move || {
+                let mut buffer = vec![0; BUFFER];
+                // An error or nothing: the test has ended.
+                while let Ok(count @ 1..) = server.recv(&mut buffer) {
+                    for message in messages(&buffer[..count]) {
+                        let yes = packed(ERROR, message.sequence, &[0; 4]);
+                        if tell.send(message).is_err() || server.send(&yes).is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+            (socket, Self { far, asked })
+        }
+
+        /// Say something that nobody asked for.
+        pub fn say(&self, kind: u16, payload: &[u8]) {
+            self.far.send(&packed(kind, 0, payload)).unwrap();
+        }
+
+        /// The next request that is so.
+        pub fn asked(&self, right: impl Fn(&[u8]) -> bool) -> Vec<u8> {
+            loop {
+                let message = self.asked.recv_timeout(Duration::from_secs(10));
+                let payload = message.expect("it was not asked").payload;
+                if right(&payload) {
+                    return payload;
+                }
+            }
+        }
+
+        /// Whether no request that is so has come.
+        pub fn not_asked(&self, right: impl Fn(&[u8]) -> bool) -> bool {
+            !self.asked.try_iter().any(|message| right(&message.payload))
+        }
+    }
+
+    #[test]
+    fn what_comes_between_a_request_and_its_answer_is_kept() {
+        let (mut socket, kernel) = Kernel::new();
+        assert!(socket.unasked().unwrap().is_empty());
+        kernel.say(28, b"one");
+        assert_eq!(socket.request(28, 0, b"do").unwrap(), []);
+        assert!(socket.has_unasked());
+        kernel.say(28, b"two");
+        let payloads = |list: Vec<Message>| -> Vec<Vec<u8>> {
+            list.into_iter().map(|message| message.payload).collect()
+        };
+        assert_eq!(payloads(socket.unasked().unwrap()), [b"one", b"two"]);
+        assert!(!socket.has_unasked() && socket.unasked().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_families_are_listed() {
+        let mut socket = Socket::open(libc::NETLINK_GENERIC).unwrap();
+        // The controller itself is one.
+        assert!(Family::is_there(&mut socket, "nlctrl").unwrap());
+        assert!(!Family::is_there(&mut socket, "no-such").unwrap());
+    }
 
     #[test]
     fn attributes_are_padded_and_read_back() {

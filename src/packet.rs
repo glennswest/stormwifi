@@ -23,6 +23,16 @@ fn address(index: u32, to: Option<&Mac>) -> libc::sockaddr_ll {
 }
 
 impl PacketSocket {
+    /// One on which nothing comes, for tests.
+    #[cfg(test)]
+    pub fn silent() -> Self {
+        let (near, _) = std::os::unix::net::UnixDatagram::pair().expect("a pair of sockets");
+        Self {
+            fd: near.into(),
+            index: 0,
+        }
+    }
+
     pub fn open(index: u32) -> io::Result<Self> {
         let protocol = libc::c_int::from(eapol::ETHERTYPE.to_be());
         let address = address(index, None);

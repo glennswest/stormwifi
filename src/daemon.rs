@@ -2,7 +2,7 @@
 
 use crate::access::{self, Access, Rules};
 use crate::api::{self, Answer, Call, ErrorCode, Event, Failure, Line, Request, State, Status};
-use crate::nl80211::{command, Wifi};
+use crate::nl80211::{command, Event as KernelEvent, Wifi};
 use crate::radio::{self, Choice};
 use crate::rfkill::{Blocked, Rfkill};
 use crate::rtnl::Route;
@@ -281,13 +281,17 @@ impl Daemon {
             // poll leaves out a negative one.
             wanted.push((self.rfkill.as_ref().map_or(-1, Rfkill::raw), false));
             wanted.extend(self.stations.iter().map(|station| (station.raw(), false)));
+            let own = wanted.len();
+            wanted.push((self.system.wifi.raw_own(), false));
             let first_client = wanted.len();
             wanted.extend(
                 self.clients
                     .iter()
                     .map(|client| (client.stream.as_raw_fd(), !client.output.is_empty())),
             );
-            let ready = sys::poll(&wanted, timeout)?;
+            // Some may have come with the answers to our requests, and poll does not see those.
+            let waiting = self.system.wifi.has_own_events();
+            let ready = sys::poll(&wanted, if waiting { 0 } else { timeout })?;
             let now = Instant::now();
 
             if ready[0] && self.signals(now)? {
@@ -296,7 +300,10 @@ impl Daemon {
             if ready[1] {
                 self.kernel_events(now);
             }
-            for (station, ready) in self.stations.iter_mut().zip(&ready[4..first_client]) {
+            if ready[own] || waiting {
+                self.own_events(now);
+            }
+            for (station, ready) in self.stations.iter_mut().zip(&ready[4..own]) {
                 if *ready {
                     station.receive(&mut self.system, now);
                 }
@@ -360,13 +367,30 @@ impl Daemon {
                 self.find_interfaces(now);
                 continue;
             }
-            for station in self
-                .stations
-                .iter_mut()
-                .filter(|station| Some(station.interface.index) == event.interface)
-            {
-                station.event(&event, &mut self.system, now);
+            self.to_station(&event, now);
+        }
+    }
+
+    fn to_station(&mut self, event: &KernelEvent, now: Instant) {
+        for station in self
+            .stations
+            .iter_mut()
+            .filter(|station| Some(station.interface.index) == event.interface)
+        {
+            station.event(event, &mut self.system, now);
+        }
+    }
+
+    /// What the kernel says to us alone.
+    fn own_events(&mut self, now: Instant) {
+        match self.system.wifi.own_events() {
+            Ok(events) => {
+                for event in events {
+                    self.to_station(&event, now);
+                }
             }
+            // The times that each step has find out what went wrong.
+            Err(error) => eprintln!("stormwifid: messages of the kernel: {error}"),
         }
     }
 

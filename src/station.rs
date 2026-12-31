@@ -4,7 +4,9 @@ use crate::api::{self, Connect, ErrorCode, Failure, Name, State, Status};
 use crate::eapol::{Action, KeyError, Supplicant};
 use crate::ie::{self, Plan, PlanError, Security};
 use crate::lease::{Client, Leasing, Outcome};
-use crate::nl80211::{channel, command, Bss, Card, Event, Interface, Join, Wifi};
+use crate::nl80211::{
+    channel, command, Bss, Card, Event, Interface, Join, SaeBy, Wifi, ALGORITHM_SAE, EXTERNAL_START,
+};
 use crate::packet::PacketSocket;
 use crate::rtnl::{self, Route};
 use crate::sae::{Sae, SaeError, STATUS_ANTI_CLOGGING, STATUS_CHALLENGE_FAILURE};
@@ -34,6 +36,8 @@ const FIRST_ROAM_SCAN: Duration = Duration::from_secs(10);
 const LAST_ROAM_SCAN: Duration = Duration::from_secs(120);
 /// How long an address stays without a connection, for one to the same network.
 const KEEP_ADDRESS: Duration = Duration::from_secs(30);
+/// When a message of SAE that we send as a frame goes out again. The driver does not see to it.
+const AGAIN: Duration = Duration::from_secs(1);
 const TRIES: u8 = 3;
 
 #[derive(Debug, Clone)]
@@ -145,6 +149,12 @@ struct Link {
     early: Vec<Vec<u8>>,
     deadline: Option<Instant>,
     held: Option<Held>,
+    /// The driver does SAE and the handshake, and says when it is done.
+    driver_keys: bool,
+    /// It said so before it told of the association.
+    authorized: bool,
+    /// The last message of SAE that we sent as a frame, and when it goes out again.
+    sent: Option<(Vec<u8>, Instant)>,
 }
 
 /// New keys that wait until our fourth message has arrived.
@@ -232,8 +242,28 @@ impl Station {
         blocked: bool,
         now: Instant,
     ) -> io::Result<Self> {
-        let card = system.wifi.card(interface.wiphy)?;
+        let mut card = system.wifi.card(interface.wiphy)?;
         let socket = PacketSocket::open(interface.index)?;
+        if card.sae_by(system.options.driver_joins) == Some(SaeBy::External) {
+            if let Err(error) = system.wifi.register_authentication(interface.index) {
+                println!(
+                    "stormwifid: {}: no WPA3, as the driver gives no authentication frames: {error}",
+                    interface.name
+                );
+                card.abilities.sae = false;
+            }
+        }
+        Ok(Self::with(interface, card, socket, system, blocked, now))
+    }
+
+    fn with(
+        interface: Interface,
+        card: Card,
+        socket: PacketSocket,
+        system: &mut System,
+        blocked: bool,
+        now: Instant,
+    ) -> Self {
         let leasing = system
             .options
             .dhcp
@@ -269,7 +299,7 @@ impl Station {
             },
         };
         this.bring_up(system);
-        Ok(this)
+        this
     }
 
     pub fn raw(&self) -> RawFd {
@@ -298,10 +328,13 @@ impl Station {
         self.card.takes_steps() && !system.options.driver_joins
     }
 
+    fn sae_by(&self, system: &System) -> Option<SaeBy> {
+        self.card.sae_by(system.options.driver_joins)
+    }
+
     fn abilities(&self, system: &System) -> ie::Abilities {
-        // SAE is a dialogue of ours, for which the driver has to take the steps.
         ie::Abilities {
-            sae: self.card.abilities.sae && self.steps(system),
+            sae: self.sae_by(system).is_some(),
             ..self.card.abilities.clone()
         }
     }
@@ -787,6 +820,9 @@ impl Station {
             supplicant: None,
             early: Vec::new(),
             held: None,
+            driver_keys: false,
+            authorized: false,
+            sent: None,
             deadline: Some(now + if steps { STEP_TIME } else { STEP_TIME * 2 }),
         };
         if let Err(error) = self.first_step(&mut link, steps, system) {
@@ -811,11 +847,16 @@ impl Station {
             .unwrap_or_default();
         let (own, peer) = (self.interface.mac, link.bss.bssid);
         let mut message = None;
-        if link.plan.akm == Some(ie::AKM_SAE) {
+        let wpa3 = link.plan.akm == Some(ie::AKM_SAE);
+        let sae_by = self.sae_by(system).filter(|_| wpa3);
+        if sae_by == Some(SaeBy::Steps) {
             let sae = Sae::new(link.plan.hashed, &password, &link.bss.ssid, &own, &peer)
                 .ok_or(io::ErrorKind::InvalidInput)?;
             message = Some(sae.commit(None));
             link.sae = Some(sae);
+        } else if wpa3 {
+            // Else it asks for the authentication, and we begin then.
+            link.driver_keys = sae_by == Some(SaeBy::Driver);
         } else if link.plan.akm.is_some() {
             let psk = crypto::psk(&password, &link.bss.ssid);
             link.supplicant = Supplicant::new(&link.plan, psk, peer, own, &link.bss.elements);
@@ -829,7 +870,7 @@ impl Station {
         if steps {
             system.wifi.authenticate(&join, message.as_deref())
         } else {
-            system.wifi.connect(&join)
+            system.wifi.connect(&join, sae_by, &password)
         }
     }
 
@@ -885,15 +926,25 @@ impl Station {
     fn tell_kernel(&self, link: &Link, system: &mut System) {
         let steps = self.steps(system);
         // It may have ended by itself, and then there is nothing to leave.
+        let authenticates = matches!(link.phase, Phase::Authenticate | Phase::Confirm);
+        if authenticates && !steps {
+            // The driver waits for the end of it.
+            let _ = system
+                .wifi
+                .authentication_done(self.interface.index, &link.bss, 1, None);
+        }
         let _ = match link.phase {
-            Phase::Authenticate | Phase::Confirm => {
+            Phase::Authenticate | Phase::Confirm if steps => {
                 system.wifi.forget(self.interface.index, &link.bss.bssid)
             }
             _ => system
                 .wifi
                 .leave(self.interface.index, &link.bss.bssid, steps),
         };
-        if let Some(previous) = link.previous.filter(|_| link.phase == Phase::Authenticate) {
+        let old = link
+            .previous
+            .filter(|_| steps && link.phase == Phase::Authenticate);
+        if let Some(previous) = old {
             // It may never have come to leaving the old access point.
             let _ = system.wifi.leave(self.interface.index, &previous, steps);
         }
@@ -976,7 +1027,31 @@ impl Station {
                     self.associated(event.field(2).unwrap_or(1), system, now);
                 }
             }
-            (command::CONNECT, Phase::Join) if !steps => {
+            (command::EXTERNAL_AUTH, Phase::Join | Phase::Authenticate | Phase::Confirm)
+                if !steps =>
+            {
+                self.asked_to_authenticate(event, system, now)
+            }
+            (command::FRAME, Phase::Authenticate | Phase::Confirm)
+                if !steps
+                    && ours
+                    && event.address(1) == Some(link.bss.bssid)
+                    && event.field(0) == Some(ALGORITHM_SAE) =>
+            {
+                self.authenticated(event, system, now)
+            }
+            (command::PORT_AUTHORIZED, Phase::Join) if link.driver_keys && ours => {
+                if let Some(link) = &mut self.link {
+                    link.authorized = true;
+                }
+            }
+            (command::PORT_AUTHORIZED, Phase::Handshake) if link.driver_keys && ours => {
+                self.joined(system, now)
+            }
+            // While we authenticate, only the end of it is news.
+            (command::CONNECT, Phase::Authenticate | Phase::Confirm)
+                if !steps && !event.timed_out && event.status == Some(0) => {}
+            (command::CONNECT, Phase::Join | Phase::Authenticate | Phase::Confirm) if !steps => {
                 if event.timed_out {
                     self.fail(
                         ErrorCode::Timeout,
@@ -998,6 +1073,11 @@ impl Station {
             (command::DISCONNECT, Phase::Handshake | Phase::Up) if !steps => {
                 self.lost(event.reason, false, system, now)
             }
+            (command::ROAM, Phase::Handshake | Phase::Up)
+                if link.driver_keys && event.mac.is_some() =>
+            {
+                self.moved(event.mac.unwrap_or_default(), now)
+            }
             // The card changed the access point: the keys are new, so join again.
             (command::ROAM, Phase::Handshake | Phase::Up) if !steps => {
                 self.fail(
@@ -1008,6 +1088,122 @@ impl Station {
                 );
             }
             _ => {}
+        }
+    }
+
+    /// The driver changed the access point, and makes the keys for it.
+    fn moved(&mut self, bssid: Mac, now: Instant) {
+        let Some(link) = &mut self.link else { return };
+        let same = |bss: &&Bss| bss.bssid == bssid && bss.ssid == link.bss.ssid;
+        match self.results.iter().find(same) {
+            Some(bss) => link.bss = bss.clone(),
+            None => link.bss.bssid = bssid,
+        }
+        link.phase = Phase::Handshake;
+        link.authorized = false;
+        link.deadline = Some(now + HANDSHAKE_TIME);
+        self.changes.status = true;
+        self.log(&format!("the card changed to {}", mac_text(&bssid)));
+    }
+
+    /// The driver joins, and wants SAE of us.
+    fn asked_to_authenticate(&mut self, event: &Event, system: &mut System, now: Instant) {
+        let Some(link) = &mut self.link else { return };
+        // With the status 1 the driver ends what it began.
+        link.phase = Phase::Authenticate;
+        if event.action != Some(EXTERNAL_START) {
+            let words = "the card gave up the authentication";
+            return self.fail(ErrorCode::Timeout, words.into(), system, now);
+        }
+        if event.bssid != Some(link.bss.bssid) || link.plan.akm != Some(ie::AKM_SAE) {
+            let words = "the card wants to authenticate with another access point";
+            return self.fail(ErrorCode::Card, words.into(), system, now);
+        }
+        let password = link.profile.known.password.clone().map(Zeroizing::new);
+        let sae = Sae::new(
+            link.plan.hashed,
+            &password.unwrap_or_default(),
+            &link.bss.ssid,
+            &self.interface.mac,
+            &link.bss.bssid,
+        );
+        let Some(sae) = sae else {
+            let words = "the password cannot be used with this network";
+            return self.fail(ErrorCode::System, words.into(), system, now);
+        };
+        let message = sae.commit(None);
+        link.sae = Some(sae);
+        link.tokens = 0;
+        self.changes.status = true;
+        self.send_sae(message, system, now);
+    }
+
+    fn send_sae(&mut self, message: Vec<u8>, system: &mut System, now: Instant) {
+        let steps = self.steps(system);
+        let Some(link) = &mut self.link else { return };
+        link.deadline = Some(now + STEP_TIME);
+        let result = if steps {
+            let join = Join {
+                interface: self.interface.index,
+                bss: &link.bss,
+                plan: &link.plan,
+                previous: link.previous,
+            };
+            system.wifi.authenticate(&join, Some(&message))
+        } else {
+            let (index, own) = (self.interface.index, self.interface.mac);
+            let result = system
+                .wifi
+                .send_authentication(index, &own, &link.bss, &message);
+            link.sent = Some((message, now + AGAIN));
+            result
+        };
+        if let Err(error) = result {
+            self.fail(
+                ErrorCode::System,
+                format!("the kernel did not go on: {error}"),
+                system,
+                now,
+            );
+        }
+    }
+
+    /// The access point has not answered. The deadline ends this.
+    fn send_again(&mut self, system: &mut System, now: Instant) {
+        let Some(link) = &mut self.link else { return };
+        let Some((message, at)) = &mut link.sent else {
+            return;
+        };
+        *at = now + AGAIN;
+        let (index, own) = (self.interface.index, self.interface.mac);
+        let result = system
+            .wifi
+            .send_authentication(index, &own, &link.bss, message);
+        if let Err(error) = result {
+            self.log(&format!("a message does not go out again: {error}"));
+        }
+    }
+
+    /// We have done the driver's authentication, and it goes on.
+    fn hand_back(&mut self, system: &mut System, now: Instant) {
+        let Some(link) = &mut self.link else { return };
+        link.phase = Phase::Join;
+        link.sent = None;
+        link.deadline = Some(now + STEP_TIME * 2);
+        self.changes.status = true;
+        let result = system.wifi.authentication_done(
+            self.interface.index,
+            &link.bss,
+            0,
+            link.sae.as_ref().map(Sae::pmkid),
+        );
+        if let Err(error) = result {
+            self.fail(
+                ErrorCode::System,
+                format!("the kernel did not go on: {error}"),
+                system,
+                now,
+            );
         }
     }
 
@@ -1144,12 +1340,6 @@ impl Station {
             return;
         };
         let body = event.frame.get(30..).unwrap_or_default();
-        let join = Join {
-            interface: self.interface.index,
-            bss: &link.bss,
-            plan: &link.plan,
-            previous: link.previous,
-        };
         let Some(sae) = &mut link.sae else {
             if status != 0 {
                 let words = format!(
@@ -1185,18 +1375,9 @@ impl Station {
             _ => return,
         };
         match result {
-            Ok(Some(message)) => {
-                link.deadline = Some(now + STEP_TIME);
-                if let Err(error) = system.wifi.authenticate(&join, Some(&message)) {
-                    self.fail(
-                        ErrorCode::System,
-                        format!("the kernel did not go on: {error}"),
-                        system,
-                        now,
-                    );
-                }
-            }
-            Ok(None) => self.associate(system, now),
+            Ok(Some(message)) => self.send_sae(message, system, now),
+            Ok(None) if self.steps(system) => self.associate(system, now),
+            Ok(None) => self.hand_back(system, now),
             Err(SaeError::Confirm | SaeError::Refused(STATUS_CHALLENGE_FAILURE)) => {
                 self.fail(
                     ErrorCode::WrongPassword,
@@ -1255,15 +1436,22 @@ impl Station {
 
     fn associated(&mut self, status: u16, system: &mut System, now: Instant) {
         let Some(link) = &mut self.link else { return };
+        if status == STATUS_CHALLENGE_FAILURE && link.driver_keys {
+            let words = "the password is wrong";
+            return self.fail(ErrorCode::WrongPassword, words.into(), system, now);
+        }
         if status != 0 {
-            let words = format!(
-                "the access point refused the association: {}",
-                status_text(status)
-            );
+            let words = if link.driver_keys {
+                // Not every driver says at which step it was.
+                "the card could not join, perhaps for a wrong password"
+            } else {
+                "the access point refused the association"
+            };
+            let words = format!("{words}: {}", status_text(status));
             return self.fail(ErrorCode::Rejected, words, system, now);
         }
         self.changes.status = true;
-        if link.plan.akm.is_none() {
+        if link.plan.akm.is_none() || (link.driver_keys && link.authorized) {
             return self.joined(system, now);
         }
         link.phase = Phase::Handshake;
@@ -1523,15 +1711,28 @@ impl Station {
         let link = self.link.as_ref().and_then(|link| link.deadline);
         let kept = self.kept.as_ref().map(|kept| kept.1);
         let held = self.held_until();
-        [self.scanning, self.next_scan, leasing, link, kept, held]
-            .into_iter()
-            .flatten()
-            .min()
+        let again = self.again_at();
+        [
+            self.scanning,
+            self.next_scan,
+            leasing,
+            link,
+            kept,
+            held,
+            again,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     fn held_until(&self) -> Option<Instant> {
         let held = self.link.as_ref()?.held.as_ref()?;
         Some(held.until)
+    }
+
+    fn again_at(&self) -> Option<Instant> {
+        self.link.as_ref()?.sent.as_ref().map(|sent| sent.1)
     }
 
     pub fn tick(&mut self, system: &mut System, now: Instant) {
@@ -1545,6 +1746,9 @@ impl Station {
         }
         if due(self.link.as_ref().and_then(|link| link.deadline)) {
             self.too_late(system, now);
+        }
+        if due(self.again_at()) {
+            self.send_again(system, now);
         }
         if due(self.scanning) {
             self.log("the scan did not end");
@@ -1594,6 +1798,9 @@ mod tests {
     use super::*;
     use crate::ie::tests::rsn_of;
     use crate::ie::{AKM_PSK, AKM_SAE, CIPHER_BIP_CMAC_128, CIPHER_CCMP_128, CIPHER_GCMP_256};
+    use crate::netlink::tests::Kernel;
+    use crate::netlink::{generic, get, get_u16, get_u32, Attributes};
+    use crate::nl80211::authentication;
     use crate::store::tests::known;
 
     fn bss(number: u8, signal: i32, cipher: u32, akm: u32, capabilities: u16) -> Bss {
@@ -1645,5 +1852,247 @@ mod tests {
             takes(&air, &profile).unwrap().1.unwrap().0,
             ErrorCode::NeedsPassword
         );
+    }
+
+    // --- A card whose driver joins, played by the test --------------------------------
+
+    const NL80211: u16 = 28;
+    const OWN: Mac = [2, 0, 0, 0, 9, 0];
+
+    struct FullMac {
+        station: Station,
+        system: System,
+        kernel: Kernel,
+        /// Of no interest, but they have to answer.
+        _others: [Kernel; 2],
+        access_point: Sae,
+        bss: Bss,
+        directory: std::path::PathBuf,
+        now: Instant,
+    }
+
+    impl FullMac {
+        fn new(name: &str, offload: bool, password: &str) -> Self {
+            let (socket, kernel) = Kernel::new();
+            let (events, silent) = Kernel::new();
+            let (route, links) = Kernel::new();
+            let directory =
+                std::env::temp_dir().join(format!("stormwifi-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&directory);
+            let mut system = System {
+                wifi: Wifi::over(socket, events, NL80211),
+                route: Route::over(route),
+                store: Store::open(&directory).unwrap(),
+                options: Options {
+                    roam_below: -70,
+                    driver_joins: false,
+                    dhcp: None,
+                },
+            };
+            let card = Card {
+                commands: vec![command::CONNECT.into()],
+                abilities: ie::Abilities {
+                    ciphers: vec![CIPHER_CCMP_128, CIPHER_BIP_CMAC_128],
+                    sae: !offload,
+                },
+                sae_offload: offload,
+                ..Card::default()
+            };
+            let interface = Interface {
+                index: 7,
+                name: "wlan7".into(),
+                mac: OWN,
+                wiphy: 0,
+            };
+            let now = Instant::now();
+            let packets = PacketSocket::silent();
+            let mut station = Station::with(interface, card, packets, &mut system, false, now);
+            let bss = bss(1, -40, CIPHER_CCMP_128, AKM_SAE, 0xc0);
+            let access_point = Sae::new(false, password, b"home", &bss.bssid, &OWN).unwrap();
+            let profile = Profile::stored(&known("home", Security::Wpa3, 0, 0));
+            station.start(profile, bss.clone(), None, &mut system, now);
+            Self {
+                station,
+                system,
+                kernel,
+                _others: [silent, links],
+                access_point,
+                bss,
+                directory,
+                now,
+            }
+        }
+
+        fn asked(&self, command: u8) -> Vec<u8> {
+            self.kernel.asked(|payload| payload[0] == command)[4..].to_vec()
+        }
+
+        /// The kernel says something to the daemon alone.
+        fn say(&mut self, command: u8, attributes: Attributes) {
+            let attributes = Attributes::new().u32(3, 7).and(attributes);
+            self.kernel.say(NL80211, &generic(command, &attributes));
+            for event in self.system.wifi.own_events().unwrap() {
+                self.station.event(&event, &mut self.system, self.now);
+            }
+        }
+
+        fn about(&self) -> Attributes {
+            Attributes::new().bytes(6, &self.bss.bssid)
+        }
+
+        fn ask_to_authenticate(&mut self) {
+            let request = Attributes::new()
+                .u32(260, EXTERNAL_START)
+                .bytes(52, b"home")
+                .bytes(245, &self.bss.bssid);
+            self.say(command::EXTERNAL_AUTH, request);
+        }
+
+        /// A frame of the access point.
+        fn frame(&mut self, message: &[u8]) {
+            let bssid = self.bss.bssid;
+            let frame = authentication(&OWN, &bssid, &bssid, message);
+            self.say(command::FRAME, Attributes::new().bytes(51, &frame));
+        }
+
+        /// The message in the frame that we sent, from its transaction number on.
+        fn sent(&self) -> Vec<u8> {
+            let request = self.asked(command::FRAME);
+            assert_eq!(get_u32(&request, 38), Some(2412));
+            let frame = get(&request, 51).unwrap();
+            let bssid = self.bss.bssid;
+            assert_eq!(frame, authentication(&bssid, &OWN, &bssid, &frame[26..]));
+            frame[26..].to_vec()
+        }
+
+        fn phase(&self) -> Option<Phase> {
+            self.station.link.as_ref().map(|link| link.phase)
+        }
+
+        fn code(&self) -> Option<ErrorCode> {
+            self.station.error.as_ref().map(|error| error.code)
+        }
+    }
+
+    impl Drop for FullMac {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.directory);
+        }
+    }
+
+    #[test]
+    fn wpa3_with_a_driver_that_asks_for_the_authentication() {
+        let mut lab = FullMac::new("external", false, "insert_password");
+        let connect = lab.asked(command::CONNECT);
+        // SAE, by hunting, and we take the part of it; no password goes to the driver.
+        assert_eq!(get_u32(&connect, 53), Some(4));
+        assert_eq!(get(&connect, 298), Some(&[1][..]));
+        assert!(get(&connect, 261).is_some() && get(&connect, 277).is_none());
+        assert_eq!(lab.phase(), Some(Phase::Join));
+
+        lab.ask_to_authenticate();
+        let commit = lab.sent();
+        lab.access_point.receive_commit(0, &commit[4..]).unwrap();
+        // It is lost, and goes out again.
+        lab.now += AGAIN;
+        assert!(lab.station.deadline().is_some_and(|at| at <= lab.now));
+        lab.station.tick(&mut lab.system, lab.now);
+        assert_eq!(lab.sent(), commit);
+
+        // Both messages of the access point come at once.
+        lab.frame(&lab.access_point.commit(None));
+        assert_eq!(lab.phase(), Some(Phase::Confirm));
+        let confirm = lab.sent();
+        let pmk = lab.access_point.receive_confirm(0, &confirm[4..]);
+        assert!(pmk.is_ok());
+        lab.frame(&lab.access_point.confirm().unwrap());
+        let done = lab.asked(command::EXTERNAL_AUTH);
+        assert_eq!(get_u16(&done, 72), Some(0));
+        assert_eq!(get(&done, 245), Some(&lab.bss.bssid[..]));
+        assert_eq!(get(&done, 85), Some(&lab.access_point.pmkid()[..]));
+        assert_eq!(lab.phase(), Some(Phase::Join));
+        assert_eq!(lab.station.again_at(), None);
+
+        // The driver associates, and the handshake is ours, with the key of SAE.
+        lab.say(command::CONNECT, lab.about().u16(72, 0));
+        assert_eq!(lab.phase(), Some(Phase::Handshake));
+        let link = lab.station.link.as_ref().unwrap();
+        assert!(link.supplicant.is_some() && !link.driver_keys);
+    }
+
+    #[test]
+    fn a_wrong_password_ends_the_driver_s_authentication() {
+        let mut lab = FullMac::new("external-wrong", false, "other_password");
+        lab.ask_to_authenticate();
+        let commit = lab.sent();
+        lab.access_point.receive_commit(0, &commit[4..]).unwrap();
+        lab.frame(&lab.access_point.commit(None));
+        lab.sent();
+        lab.frame(&lab.access_point.confirm().unwrap());
+        assert_eq!(lab.code(), Some(ErrorCode::WrongPassword));
+        let done = lab.asked(command::EXTERNAL_AUTH);
+        assert_eq!(get_u16(&done, 72), Some(1));
+        lab.asked(command::DISCONNECT);
+        assert_eq!(lab.phase(), None);
+    }
+
+    #[test]
+    fn a_driver_that_gives_up_or_wants_another_access_point() {
+        let mut lab = FullMac::new("external-abort", false, "insert_password");
+        lab.ask_to_authenticate();
+        lab.say(command::EXTERNAL_AUTH, Attributes::new().u32(260, 1));
+        assert_eq!((lab.phase(), lab.code()), (None, Some(ErrorCode::Timeout)));
+        let mut lab = FullMac::new("external-other", false, "insert_password");
+        lab.bss.bssid[5] = 1;
+        lab.ask_to_authenticate();
+        assert_eq!((lab.phase(), lab.code()), (None, Some(ErrorCode::Card)));
+        assert!(lab.kernel.not_asked(|payload| payload[0] == command::FRAME));
+    }
+
+    #[test]
+    fn wpa3_with_a_driver_that_does_it_all() {
+        // It may tell of the keys after the association, or before.
+        for (name, first) in [("offload", false), ("offload-early", true)] {
+            let mut lab = FullMac::new(name, true, "insert_password");
+            let connect = lab.asked(command::CONNECT);
+            assert_eq!(get_u32(&connect, 53), Some(4));
+            assert_eq!(get(&connect, 277), Some(&b"insert_password"[..]));
+            assert!(get(&connect, 261).is_none());
+            if first {
+                lab.say(command::PORT_AUTHORIZED, lab.about());
+                assert_eq!(lab.phase(), Some(Phase::Join));
+            }
+            lab.say(command::CONNECT, lab.about().u16(72, 0));
+            if !first {
+                assert_eq!(lab.phase(), Some(Phase::Handshake));
+                lab.say(command::PORT_AUTHORIZED, lab.about());
+            }
+            assert_eq!(lab.phase(), Some(Phase::Up));
+            assert_eq!(lab.system.store.all().len(), 1);
+            // The keys are the driver's.
+            let ours = [command::NEW_KEY, command::SET_STATION];
+            assert!(lab.kernel.not_asked(|payload| ours.contains(&payload[0])));
+
+            // It moves to another access point of the network by itself.
+            lab.bss.bssid[5] = 1;
+            lab.say(command::ROAM, lab.about());
+            assert_eq!(lab.phase(), Some(Phase::Handshake));
+            lab.say(command::PORT_AUTHORIZED, lab.about());
+            assert_eq!(lab.phase(), Some(Phase::Up));
+            assert!(lab.station.connected_to(b"home"));
+        }
+    }
+
+    #[test]
+    fn a_driver_that_does_it_all_with_a_wrong_password() {
+        for (name, status, code) in [
+            ("offload-wrong", 15, ErrorCode::WrongPassword),
+            ("offload-refused", 1, ErrorCode::Rejected),
+        ] {
+            let mut lab = FullMac::new(name, true, "insert_password");
+            lab.say(command::CONNECT, lab.about().u16(72, status));
+            assert_eq!((lab.phase(), lab.code()), (None, Some(code)));
+            assert!(lab.system.store.all().is_empty());
+        }
     }
 }

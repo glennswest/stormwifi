@@ -24,7 +24,9 @@ wpa_supplicant or iwd code. hostapd is used as a binary, in tests only, as the a
 | #24 the Surface Go: scan, WPA2, WPA3, DHCP, restart | after stormkernel-wifi#44; needs hands on the machine |
 | #3 Wi-Fi settings page, airplane mode (guest checks `settings-page`, `airplane-mode`) | built, and passed in the test guest (sc-build-28891d9a2f); the window of Settings waits for stormsettings#1 |
 | #4 top-bar Wi-Fi icon | waits for stormdesk#149: the applet slot has no host, menu, text field or way to a socket |
+| #5 WPA3 on full-MAC drivers (unit tests with a played kernel) | code complete; the proof needs a card with such a driver |
+| #28 `--wait-for-card` on StormKernel | done when closed: build and test guest, then a new tag for stormcos-lite#103 |
 | #20 a firewall zone for a stored network | open |
 | #22 what the test guest cannot do | in part: it can lose frames (#17, #23) |
 
-Gaps left out of #1: #5 (WPA3 on full-MAC drivers), #6 (802.11r), #7 (Enhanced Open). Open beside it: #9 (RUSTSEC-2026-0387, p256 0.14), #10 (Transition Disable KDE), #18 (old names of an access point).
+Gaps left out of #1: #6 (802.11r), #7 (Enhanced Open). Open beside it: #9 (RUSTSEC-2026-0387, p256 0.14), #10 (Transition Disable KDE), #18 (old names of an access point).

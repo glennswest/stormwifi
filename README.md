@@ -53,7 +53,7 @@ stays in the foreground. It says what happens on its standard output, never a pa
   arguments, and `--no-dhcp` leaves addresses to something else.
 
 `--wait-for-card` does nothing until there is a Wi-Fi card, `--interface NAME` (repeatable) limits the daemon to some interfaces, `--store DIRECTORY`
-moves the stored networks, and `--driver-joins` leaves authentication to the driver (no WPA3).
+moves the stored networks, and `--driver-joins` leaves authentication to the driver (WPA3 only if the driver does all of it).
 
 After a start it joins the stored network in reach with the highest priority, and of
 those with the same priority the one used last. Below -70 dBm (`--roam-below`) it looks

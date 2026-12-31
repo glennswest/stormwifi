@@ -18,7 +18,8 @@ const USAGE: &str = "usage: stormwifid [OPTION]...
   --dhcp PROGRAM       the DHCP client (dhcp)
   --no-dhcp            something else gives the addresses
   --roam-below DBM     look for a stronger access point below this signal (-70)
-  --driver-joins       leave authentication and association to the driver (no WPA3)
+  --driver-joins       leave authentication and association to the driver
+                       (WPA3 only if the driver does all of it)
   --version            the version
   --help               this text";
 
