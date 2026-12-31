@@ -10,7 +10,8 @@ unit tests again on stormrt, and then makes the test guest, a UEFI disk with
 - a Linux kernel of Fedora and its `mac80211_hwsim`, four simulated radios,
 - `hostapd` on three of them, each in a network namespace of its own with a bridge, a DHCP
   server and an echo server behind it (`test/guest`). On a wire between the bridges they ask
-  each other for the keys of a fast transition, and nothing else passes there,
+  each other for the keys of a fast transition, and nothing else passes there. The
+  wire is in a namespace of its own, so no traffic of the checks can go around the radio,
 - `stormwifid`, `stormwifi` and the unit out of the package, on the fourth,
 - rustysd, Lite's service manager,
 - StormCOS Lite's `dhcp`.

@@ -2,12 +2,12 @@
 
 use crate::access_point::AccessPoint;
 use crate::air::{Air, Fate};
-use crate::serve::{BROADCAST_PORT, ECHO_PORT, GATEWAY, STATION};
+use crate::serve::{bound, BROADCAST_PORT, ECHO_PORT, GATEWAY, STATION};
 use crate::{wire, Context, Result};
 use serde_json::json;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -182,7 +182,7 @@ fn echo(point: &AccessPoint) -> Result<()> {
 
 /// The access point says its name once a second.
 fn broadcast(point: &AccessPoint) -> Result<()> {
-    let voice = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, BROADCAST_PORT)).at("a UDP socket")?;
+    let voice = bound("wlan0", BROADCAST_PORT)?;
     voice
         .set_read_timeout(Some(Duration::from_secs(5)))
         .at("a timeout")?;

@@ -34,7 +34,8 @@ fn set_address(interface: &str) -> Result<()> {
         .map(|_| ())
 }
 
-fn bound(interface: &str, port: u16) -> Result<UdpSocket> {
+/// Only what comes and goes by this interface.
+pub fn bound(interface: &str, port: u16) -> Result<UdpSocket> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).at("a UDP socket")?;
     socket.set_broadcast(true).at("broadcast")?;
     // SAFETY: the pointer and the length are of the name.

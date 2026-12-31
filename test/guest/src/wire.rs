@@ -1,10 +1,13 @@
 //! The wire behind the access points. Each has a bridge, as a real one has, and a cable from
-//! it to the namespace of the daemon. There a relay passes on what access points say to each
+//! it to a namespace that has nothing else. There a relay passes on what access points say to each
 //! other about the keys of a fast transition, and nothing else: the networks behind them
-//! stay apart, with the same addresses.
+//! stay apart, with the same addresses. The cables may not end where the daemon is: the kernel
+//! would answer for its address there, and traffic would go around the radio.
 
 use crate::{Context, Result};
+use std::fs::File;
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::sync::OnceLock;
 use stormwifi::netlink::{Attributes, Socket};
 use stormwifi::{sys, Mac};
 
@@ -48,6 +51,24 @@ fn far_end(interface: &str) -> String {
     format!("to-{interface}")
 }
 
+/// Do it in the namespace of the cables. A thread of its own goes there, and ends.
+fn apart<T: Send>(work: impl FnOnce() -> std::io::Result<T> + Send) -> std::io::Result<T> {
+    static NAMESPACE: OnceLock<File> = OnceLock::new();
+    let there = || {
+        if let Some(namespace) = NAMESPACE.get() {
+            // SAFETY: one system call, on a file that stays open.
+            sys::check(unsafe { libc::setns(namespace.as_raw_fd(), libc::CLONE_NEWNET) })?;
+        } else {
+            // SAFETY: one system call, for this thread only.
+            sys::check(unsafe { libc::unshare(libc::CLONE_NEWNET) })?;
+            // The open file keeps it. The guest lays its cables one after the other.
+            let _ = NAMESPACE.set(File::open("/proc/thread-self/ns/net")?);
+        }
+        work()
+    };
+    std::thread::scope(|scope| scope.spawn(there).join().expect("the thread of the cables"))
+}
+
 /// Lay the cable to the namespace of the process.
 pub fn lay(interface: &str, process: u32) -> Result<()> {
     let plug = name(PLUG).u32(PROCESS, process);
@@ -56,7 +77,7 @@ pub fn lay(interface: &str, process: u32) -> Result<()> {
         .bytes(1, b"veth\0")
         .nested(2, Attributes::new().bytes(1, &peer));
     let cable = name(&far_end(interface)).nested(INFORMATION, information);
-    ask(CREATE, link(0, true), &cable).at("a cable")
+    apart(|| ask(CREATE, link(0, true), &cable)).at("a cable")
 }
 
 /// In the namespace of the access point: its bridge, with the address of its radio.
@@ -107,11 +128,13 @@ fn listen(interface: &str) -> std::io::Result<OwnedFd> {
 
 /// Pass on, for as long as the guest runs.
 pub fn relay(interfaces: &[&str]) -> Result<()> {
-    let ends = interfaces
-        .iter()
-        .map(|interface| listen(&far_end(interface)))
-        .collect::<std::io::Result<Vec<_>>>()
-        .at("the relay")?;
+    let ends = apart(|| {
+        interfaces
+            .iter()
+            .map(|interface| listen(&far_end(interface)))
+            .collect::<std::io::Result<Vec<_>>>()
+    })
+    .at("the relay")?;
     std::thread::spawn(move || {
         let wanted: Vec<_> = ends.iter().map(|end| (end.as_raw_fd(), false)).collect();
         let mut buffer = [0; 2048];
