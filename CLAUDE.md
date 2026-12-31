@@ -20,7 +20,7 @@ wpa_supplicant or iwd code. hostapd is used as a binary, in tests only, as the a
 | #15 review finding in the radio switches: each interface follows its own | done when closed: build and test guest |
 | #21 the stored-network file: documented, written by hand, joined at boot (guest checks `network-file`, `network-file-after-restart`) | done when closed: build, test guest, skboot1 |
 | #2 packaging for Lite and stormdesk (guest checks `service-without-a-card`, `service`) | done when closed: build, test guest, skboot1; tag v0.1.0, which stormcos-lite#103 takes |
-| #27 upload to forge's `appstream` | waits for a token of the master; `deploy/publish-rpm.sh` is ready |
+| #27 upload to forge's `appstream` | done when closed: `deploy/publish-rpm.sh` ran, and the channel serves the package. Run it after each build that passed |
 | #24 the Surface Go: scan, WPA2, WPA3, DHCP, restart | after stormkernel-wifi#44; needs hands on the machine |
 | #3 Wi-Fi settings page, airplane mode (guest checks `settings-page`, `airplane-mode`) | built, and passed in the test guest (sc-build-28891d9a2f); the window of Settings waits for stormsettings#1 |
 | #4 top-bar Wi-Fi icon | waits for stormdesk#149: the applet slot has no host, menu, text field or way to a socket |
