@@ -306,7 +306,7 @@ mod tests {
         // The first scan has the open half, which says what to ask for.
         let mut air = vec![open.clone(), unnamed.clone()];
         assert_eq!(pair(&mut air, true), [b"owe-1"]);
-        assert_eq!(air, [open.clone()]);
+        assert_eq!(air, std::slice::from_ref(&open));
         let shown = networks(&air, &[], None, None);
         assert_eq!((shown.networks.len(), shown.hidden), (1, 0));
         assert_eq!(shown.networks[0].security, Security::EnhancedOpen);
