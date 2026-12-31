@@ -33,6 +33,9 @@ const FT_SAE: &str =
     "wpa=2\nwpa_key_mgmt=FT-SAE\nrsn_pairwise=CCMP\nsae_password=insert_password\nieee80211w=2";
 const AKM_FT_PSK: &str = "00-0f-ac-4";
 const AKM_FT_SAE: &str = "00-0f-ac-9";
+/// Enhanced Open.
+const OWE: &str = "wpa=2\nwpa_key_mgmt=OWE\nrsn_pairwise=CCMP\nieee80211w=2";
+const AKM_OWE: &str = "00-0f-ac-18";
 const AKM_PSK_SHA256: &str = "00-0f-ac-6";
 const AKM_SAE: &str = "00-0f-ac-8";
 
@@ -427,6 +430,102 @@ fn open(lab: &mut Lab) -> Result<()> {
         status.state == State::Disconnected && status.address.is_none(),
         || format!("{status:?}"),
     )
+}
+
+fn connect_open(ssid: &str) -> Result<String> {
+    cli(&["connect", ssid], "")
+}
+
+fn enhanced_open(lab: &mut Lab) -> Result<()> {
+    lab.points[0].start("lab-owe", OWE)?;
+    connect_open("lab-owe")?;
+    lab.joined("lab-owe", Some(AKM_OWE))?;
+    let (status, stored) = (status()?.security, known()?[0].security);
+    ensure(
+        status == Some(Security::EnhancedOpen) && stored == Security::EnhancedOpen,
+        || format!("it is {status:?}, and stored as {stored}"),
+    )?;
+    println!("{}", cli(&["status"], "")?);
+    lab.needs_the_group_key()?;
+    // Without encryption it is not the network that was stored.
+    lab.points[0].start("lab-owe", "")?;
+    expect_failure(connect_open("lab-owe"), "not what was stored")?;
+    forget_all()
+}
+
+/// The configuration of a network that is there encrypted, without its name, and open.
+fn both_halves(point: &AccessPoint, secret: &str, open: &str) -> Result<String> {
+    let own = &point.bssid;
+    let other = own
+        .strip_suffix("00")
+        .map(|start| format!("{start}01"))
+        .ok_or_else(|| format!("{own} is no address for two"))?;
+    Ok(format!(
+        "{OWE}\nignore_broadcast_ssid=1\nowe_transition_bssid={other}\nowe_transition_ssid=\"{open}\"\n\
+         bss={}_open\nbssid={other}\nbridge=br0\nctrl_interface=/run/hostapd\nssid={open}\n\
+         owe_transition_bssid={own}\nowe_transition_ssid=\"{secret}\"",
+        point.interface
+    ))
+}
+
+fn enhanced_open_transition(lab: &mut Lab) -> Result<()> {
+    // It was an open network when it was stored.
+    lab.points[0].start("lab-cafe", "")?;
+    connect_open("lab-cafe")?;
+    for (at_number, channel) in [(0, 1), (1, 6)] {
+        let secret = format!("owe-{at_number}");
+        let halves = both_halves(&lab.points[at_number], &secret, "lab-cafe")?;
+        // The channel is one for both, and goes before the second.
+        lab.points[at_number].start(&secret, &format!("channel={channel}\n{halves}"))?;
+        if at_number == 0 {
+            let point = &lab.points[0];
+            until("the encrypted half", 60, |status| at(status, point))?;
+            lab.joined("lab-cafe", Some(AKM_OWE))?;
+            ensure(known()?[0].security == Security::Open, || {
+                "it is no longer stored as open".into()
+            })?;
+            // And as a new one, by the name that a person sees.
+            forget_all()?;
+            let text = cli(&["--json", "list"], "")?;
+            let networks: Networks = serde_json::from_str(&text).at(&text)?;
+            let [cafe] = &networks.networks[..] else {
+                return Err(text);
+            };
+            let right = cafe.name.ssid == "lab-cafe"
+                && cafe.security == Security::EnhancedOpen
+                && cafe.supported
+                && cafe.access_points == 1
+                && networks.hidden == 0;
+            ensure(right, || text.clone())?;
+            connect_open("lab-cafe")?;
+            ensure(at(&status()?, point), || "it is at the open half".into())?;
+            lab.joined("lab-cafe", Some(AKM_OWE))?;
+            ensure(known()?[0].security == Security::EnhancedOpen, || {
+                "it is not stored as encrypted".into()
+            })?;
+        }
+    }
+    // To another access point, whose encrypted half has another name.
+    lab.points[0].strength(-80)?;
+    let point = &lab.points[1];
+    until("the stronger access point", 60, |status| at(status, point))?;
+    point.expect_station(AKM_OWE)?;
+    traffic(point)?;
+    // By itself after a start.
+    lab.start_daemon(&[])?;
+    let point = &lab.points[1];
+    until("the stored network", 30, |status| at(status, point))?;
+    traffic(point)?;
+    // The open half alone is not joined, by a person's request neither.
+    lab.points[1].stop();
+    lab.points[0].strength(-40)?;
+    forget_all()?;
+    lab.points[0].start(
+        "lab-cafe",
+        "owe_transition_bssid=02:00:00:00:77:00\nowe_transition_ssid=\"nobody\"",
+    )?;
+    expect_failure(connect_open("lab-cafe"), "encrypted half")?;
+    ensure(known()?.is_empty(), || "it is stored".into())
 }
 
 fn wpa2(lab: &mut Lab) -> Result<()> {
@@ -1046,6 +1145,10 @@ fn driver_joins(lab: &mut Lab) -> Result<()> {
     let fast = format!("{FT_PSK}\n{}", domain(&lab.points[0], &[], "5a"));
     lab.join_one("lab-fast", &fast, Some(AKM_FT_PSK))?;
     forget_all()?;
+    lab.points[0].start("lab-owe", OWE)?;
+    connect_open("lab-owe")?;
+    lab.joined("lab-owe", Some(AKM_OWE))?;
+    forget_all()?;
     // The driver cannot join WPA3 for us, so the stronger access point is passed over.
     lab.points[0].start("lab-both", WPA3)?;
     lab.points[1].start("lab-both", &format!("{WPA2}\nchannel=6"))?;
@@ -1339,10 +1442,12 @@ pub fn first_boot() -> Result<bool> {
 
 pub fn second_boot() -> Result<bool> {
     let mut lab = Lab::new()?;
-    let checks: [(&str, Check); 30] = [
+    let checks: [(&str, Check); 32] = [
         ("network-file-after-restart", network_file_again),
         ("scan", scan),
         ("open", open),
+        ("enhanced-open", enhanced_open),
+        ("enhanced-open-transition", enhanced_open_transition),
         ("wpa2", wpa2),
         ("wpa2-hexadecimal", wpa2_hexadecimal),
         ("wpa2-sha256-pmf", wpa2_sha256),

@@ -41,7 +41,7 @@ fn security(security: Security) -> &'static str {
         Security::Wpa3 => "WPA3",
         Security::Wpa2Wpa3 => "WPA2/WPA3",
         Security::Legacy => "WEP or WPA, which are not secure",
-        Security::EnhancedOpen => "Enhanced Open, which cannot be joined",
+        Security::EnhancedOpen => "Enhanced Open",
         Security::Enterprise => "Enterprise, which cannot be joined",
         Security::Other => "A kind that cannot be joined",
     }

@@ -9,11 +9,13 @@ use crate::nl80211::{
     channel, command, Bss, Card, Event, Interface, Join, SaeBy, Wifi, ALGORITHM_FT, ALGORITHM_SAE,
     EXTERNAL_START,
 };
+use crate::owe;
 use crate::packet::PacketSocket;
 use crate::rtnl::{self, Route};
 use crate::sae::{Sae, SaeError, STATUS_ANTI_CLOGGING, STATUS_CHALLENGE_FAILURE};
 use crate::select::{
-    automatic, fits, kind, networks, place, requested, roam, scan_parts, Penalties, Place,
+    automatic, fits, kind, networks, open_half, pair, place, requested, roam, scan_parts,
+    Penalties, Place,
 };
 use crate::store::{Known, Store};
 use crate::{crypto, mac_text, Mac};
@@ -100,7 +102,10 @@ impl Profile {
         match self.security {
             Some(stored) => fits(stored, air),
             // With a password in hand, one without protection is not the network.
-            None => self.known.password.is_none() || air != Security::Open,
+            None => {
+                self.known.password.is_none()
+                    || !matches!(air, Security::Open | Security::EnhancedOpen)
+            }
         }
     }
 }
@@ -120,13 +125,17 @@ fn agree(
                 PlanError::Security => {
                     (ErrorCode::Security, "networks of this kind are not joined")
                 }
+                PlanError::Twin => (
+                    ErrorCode::NotFound,
+                    "the encrypted half of this Enhanced Open network is not in reach",
+                ),
                 PlanError::Card => (
                     ErrorCode::Card,
                     "the card cannot do what this network wants",
                 ),
             }
         })?;
-    let with_psk = plan.akm.is_some() && !ie::is_sae(plan.akm);
+    let with_psk = ie::is_psk(plan.akm);
     let usable =
         |password: &str| (8..=63).contains(&password.len()) || crypto::is_raw_psk(password);
     if with_psk && !password.is_some_and(usable) {
@@ -157,6 +166,10 @@ struct Link {
     authorized: bool,
     /// The last message of SAE that we sent as a frame, and when it goes out again.
     sent: Option<(Vec<u8>, Instant)>,
+    /// The elements of our association request.
+    request: Vec<u8>,
+    /// The key exchange of Enhanced Open, until the access point answers.
+    exchange: Option<owe::Exchange>,
     /// The PSK or the key of SAE, until the access point says who holds the domain's key.
     master: Option<Zeroizing<Vec<u8>>>,
     /// The key of the mobility domain, and until when it is good.
@@ -195,6 +208,8 @@ pub struct Station {
     /// The names of the kernel's scans that are still to come for this one.
     parts: VecDeque<Vec<Vec<u8>>>,
     scan_began: Instant,
+    /// This scan has asked for the encrypted halves of Enhanced Open networks.
+    twins_asked: bool,
     /// Where the hidden networks begin that had no place in the last scan.
     names_from: usize,
     next_scan: Option<Instant>,
@@ -293,6 +308,7 @@ impl Station {
             scanning: None,
             parts: VecDeque::new(),
             scan_began: now,
+            twins_asked: false,
             names_from: 0,
             next_scan: Some(now),
             scan_wait: FIRST_SCAN,
@@ -349,6 +365,7 @@ impl Station {
             fast: self.steps(system),
             // A driver that has the password makes its keys in its own way.
             ft_sae: self.sae_by(system) != Some(SaeBy::Driver),
+            owe: self.card.owe(),
             ..self.card.abilities.clone()
         }
     }
@@ -395,7 +412,10 @@ impl Station {
                 ));
             }
             profile.known.password = Some(password.clone());
-            if profile.security == Some(Security::Open) {
+            if matches!(
+                profile.security,
+                Some(Security::Open | Security::EnhancedOpen)
+            ) {
                 profile.security = None;
             }
         }
@@ -411,12 +431,13 @@ impl Station {
         self.changes.status = true;
         if self.results_at.is_some_and(|at| at + FRESH > now)
             && self.scanning.is_none()
-            && self.results.iter().any(|bss| bss.ssid == ssid)
+            && (self.results.iter()).any(|bss| bss.ssid == ssid && !open_half(bss))
         {
             self.choose(system, now);
         } else if self.scanning.is_some() {
             // The scan that is going on may not ask for this name, so the next part does.
             self.parts = [vec![ssid]].into();
+            self.twins_asked = false;
         } else {
             self.scan(true, system, now)?;
         }
@@ -484,6 +505,7 @@ impl Station {
         }
         self.parts = parts.into();
         self.scan_began = now;
+        self.twins_asked = false;
         self.next_part(fresh, system, now).map_err(|error| {
             self.next_scan = Some(now + self.scan_wait);
             Failure::new(
@@ -791,6 +813,17 @@ impl Station {
         let steps = self.steps(system);
         let plan = match agree(&self.abilities(system), &profile, &bss) {
             Ok(plan) => plan,
+            Err((ErrorCode::NotFound, words)) => {
+                // An answer can be lost, so it is looked for again soon.
+                self.access_points.add(
+                    place(&bss),
+                    Duration::from_secs(5),
+                    Duration::from_secs(300),
+                    now,
+                );
+                let code = ErrorCode::NotFound;
+                return self.try_again(code, words.into(), &ssid, system, now);
+            }
             Err((code, words)) => {
                 self.refused.add(
                     ssid.clone(),
@@ -801,7 +834,7 @@ impl Station {
                 return self.give_up(code, words.into(), &ssid);
             }
         };
-        if plan.akm.is_none() {
+        if matches!(plan.akm, None | Some(ie::AKM_OWE)) {
             profile.known.password = None;
         }
         if self.kept.as_ref().is_some_and(|kept| kept.0 != ssid) {
@@ -839,6 +872,8 @@ impl Station {
         let mut link = Link {
             profile,
             bss,
+            request: plan.elements.clone(),
+            exchange: None,
             plan,
             phase: if steps {
                 Phase::Authenticate
@@ -907,6 +942,10 @@ impl Station {
         } else if wpa3 {
             // Else it asks for the authentication, and we begin then.
             link.driver_keys = sae_by == Some(SaeBy::Driver);
+        } else if link.plan.akm == Some(ie::AKM_OWE) {
+            let exchange = owe::Exchange::begin();
+            link.request.append(&mut exchange.element());
+            link.exchange = Some(exchange);
         } else if link.plan.akm.is_some() {
             let psk = crypto::psk(&password, &link.bss.ssid);
             if link.plan.mobility.is_some() {
@@ -919,7 +958,7 @@ impl Station {
             interface: self.interface.index,
             bss: &link.bss,
             plan: &link.plan,
-            elements: &link.plan.elements,
+            elements: &link.request,
             previous: link.previous,
         };
         if steps {
@@ -1291,7 +1330,7 @@ impl Station {
 
     fn lost(&mut self, reason: Option<u16>, by_us: bool, system: &mut System, now: Instant) {
         let Some(link) = &self.link else { return };
-        let with_psk = !ie::is_sae(link.plan.akm);
+        let with_psk = ie::is_psk(link.plan.akm);
         if link.phase == Phase::Handshake
             && with_psk
             && link
@@ -1331,10 +1370,12 @@ impl Station {
     }
 
     fn scanned(&mut self, system: &mut System, now: Instant) {
+        let mut twins = Vec::new();
         match system.wifi.scan_results(self.interface.index) {
             Ok(mut results) => {
                 let oldest = SCAN_TIME.max(now.saturating_duration_since(self.scan_began));
                 results.retain(|bss| u128::from(bss.age_ms) < oldest.as_millis());
+                twins = pair(&mut results, self.card.owe());
                 self.results = results;
                 self.results_at = Some(now);
             }
@@ -1343,6 +1384,9 @@ impl Station {
         self.scanning = None;
         if self.request_is_here(system, now) {
             self.parts.clear();
+        } else if !twins.is_empty() && !std::mem::replace(&mut self.twins_asked, true) {
+            twins.truncate(self.card.max_ssids.max(1));
+            self.parts.push_back(twins);
         }
         if !self.parts.is_empty() {
             match self.next_part(false, system, now) {
@@ -1376,7 +1420,11 @@ impl Station {
             return;
         };
         let current = link.bss.bssid;
-        let stored = link.profile.security.unwrap_or_else(|| kind(&link.bss));
+        let stored = match kind(&link.bss) {
+            // Not from encryption to none.
+            Security::EnhancedOpen => Security::EnhancedOpen,
+            air => link.profile.security.unwrap_or(air),
+        };
         let card = self.abilities(system);
         let held = |bss: &Bss| {
             self.access_points.holds(&place(bss), now) || agree(&card, &link.profile, bss).is_err()
@@ -1526,7 +1574,7 @@ impl Station {
             interface: self.interface.index,
             bss: &link.bss,
             plan: &link.plan,
-            elements: agreed.unwrap_or(&link.plan.elements),
+            elements: agreed.unwrap_or(&link.request),
             previous: link.previous,
         };
         if let Err(error) = system.wifi.associate(&join) {
@@ -1575,6 +1623,16 @@ impl Station {
         self.changes.status = true;
         if link.plan.akm.is_none() || (link.driver_keys && link.authorized) {
             return self.joined(system, now);
+        }
+        if let Some(exchange) = link.exchange.take() {
+            link.supplicant = exchange.finish(answer).and_then(|pmk| {
+                let (peer, own) = (link.bss.bssid, self.interface.mac);
+                Supplicant::new(&link.plan, pmk, peer, own, &link.bss.elements)
+            });
+            if link.supplicant.is_none() {
+                let words = "the access point's answer has no usable key for Enhanced Open";
+                return self.fail(ErrorCode::Rejected, words.into(), system, now);
+            }
         }
         if let Some(master) = link.master.take() {
             let entered = ft::enter(
@@ -1741,11 +1799,12 @@ impl Station {
         }
         let known = &mut link.profile.known;
         let air = kind(&link.bss);
-        // Once WPA3 alone, it stays so.
-        known.security = if link.profile.security == Some(Security::Wpa3) {
-            Security::Wpa3
-        } else {
-            air
+        known.security = match link.profile.security {
+            // Once WPA3 alone, it stays so.
+            Some(Security::Wpa3) => Security::Wpa3,
+            // Not each of its access points has to have encryption.
+            Some(Security::Open) => Security::Open,
+            _ => air,
         };
         link.profile.security = Some(known.security);
         known.hidden |= link.bss.hidden;
@@ -1922,7 +1981,7 @@ impl Station {
         if link.transition.is_some() {
             return self.look_again(system, now);
         }
-        let doubted = !ie::is_sae(link.plan.akm)
+        let doubted = ie::is_psk(link.plan.akm)
             && link
                 .supplicant
                 .as_ref()
@@ -1954,6 +2013,7 @@ mod tests {
         Bss {
             bssid: [2, 0, 0, 0, number, 0],
             ssid: b"home".to_vec(),
+            air_name: None,
             frequency: 2412,
             signal,
             capability: 0,
@@ -2020,6 +2080,10 @@ mod tests {
 
     impl FullMac {
         fn new(name: &str, offload: bool, password: &str) -> Self {
+            Self::with(name, offload, password, AKM_SAE, Security::Wpa3)
+        }
+
+        fn with(name: &str, offload: bool, password: &str, akm: u32, security: Security) -> Self {
             let (socket, kernel) = Kernel::new();
             let (events, silent) = Kernel::new();
             let (route, links) = Kernel::new();
@@ -2041,6 +2105,7 @@ mod tests {
                 abilities: ie::Abilities {
                     ciphers: vec![CIPHER_CCMP_128, CIPHER_BIP_CMAC_128],
                     sae: !offload,
+                    owe: true,
                     ..ie::Abilities::default()
                 },
                 sae_offload: offload,
@@ -2055,9 +2120,9 @@ mod tests {
             let now = Instant::now();
             let packets = PacketSocket::silent();
             let mut station = Station::with(interface, card, packets, &mut system, false, now);
-            let bss = bss(1, -40, CIPHER_CCMP_128, AKM_SAE, 0xc0);
+            let bss = bss(1, -40, CIPHER_CCMP_128, akm, 0xc0);
             let access_point = Sae::new(false, password, b"home", &bss.bssid, &OWN).unwrap();
-            let profile = Profile::stored(&known("home", Security::Wpa3, 0, 0));
+            let profile = Profile::stored(&known("home", security, 0, 0));
             station.start(profile, bss.clone(), None, &mut system, now);
             Self {
                 station,
@@ -2195,6 +2260,33 @@ mod tests {
         lab.ask_to_authenticate();
         assert_eq!((lab.phase(), lab.code()), (None, Some(ErrorCode::Card)));
         assert!(lab.kernel.not_asked(|payload| payload[0] == command::FRAME));
+    }
+
+    #[test]
+    fn enhanced_open_with_a_driver_that_joins() {
+        let begin = |name| {
+            let (akm, open) = (ie::AKM_OWE, Security::EnhancedOpen);
+            let lab = FullMac::with(name, false, "insert_password", akm, open);
+            let connect = lab.asked(command::CONNECT);
+            assert_eq!(get_u32(&connect, 53), Some(0));
+            // Our key, after what the handshake repeats.
+            let sent = get(&connect, 42).unwrap();
+            let plan = lab.station.link.as_ref().unwrap().plan.elements.clone();
+            assert_eq!(sent[..plan.len()], plan);
+            assert_eq!(sent[plan.len()..][..5], [255, 35, 32, 19, 0]);
+            assert_eq!(sent.len(), plan.len() + 37);
+            lab
+        };
+        let mut lab = begin("owe");
+        let answer = owe::Exchange::begin().element();
+        lab.say(command::CONNECT, lab.about().u16(72, 0).bytes(78, &answer));
+        assert_eq!(lab.phase(), Some(Phase::Handshake));
+        assert!(lab.station.link.as_ref().unwrap().supplicant.is_some());
+
+        // The answer has no key.
+        let mut lab = begin("owe-no-key");
+        lab.say(command::CONNECT, lab.about().u16(72, 0));
+        assert_eq!((lab.phase(), lab.code()), (None, Some(ErrorCode::Rejected)));
     }
 
     #[test]

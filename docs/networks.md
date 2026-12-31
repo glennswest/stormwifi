@@ -22,15 +22,15 @@ One JSON object. Only the name is always needed.
 |---|---|---|
 | `ssid` | | the name of the network, 1 to 32 bytes, with capital and small letters as they are |
 | `ssid_hex` | | the same as bytes in hexadecimal, for a name that is not text. One of the two is enough; if both are there they have to be the same name |
-| `password` | an open network | the password, in quotes also if it is a number. For WPA2 8 to 63 characters, or the key itself as 64 hexadecimal digits |
-| `security` | `wpa2-wpa3` with a password, `open` without | `open`, `wpa2`, `wpa3` or `wpa2-wpa3`. With `wpa3` the network is never joined by WPA2. `wpa2` and `wpa2-wpa3` join by WPA2 or WPA3, whichever is there |
+| `password` | an open network, or one with Enhanced Open | the password, in quotes also if it is a number. For WPA2 8 to 63 characters, or the key itself as 64 hexadecimal digits |
+| `security` | `wpa2-wpa3` with a password, `open` without | `open`, `enhanced-open`, `wpa2`, `wpa3` or `wpa2-wpa3`. `open` joins by Enhanced Open where that is there, and `enhanced-open` joins by nothing else. With `wpa3` the network is never joined by WPA2. `wpa2` and `wpa2-wpa3` join by WPA2 or WPA3, whichever is there |
 | `hidden` | `false` | `true` for a network that does not send its name |
 | `autoconnect` | `true` | `false`: it is joined only when a person asks |
 | `priority` | `0` | a whole number. Of the networks in reach the one with the highest is joined |
 | `owner` | the machine's | the number of the user who added it, who may change and forget it ([api.md](api.md#who-may-do-what)) |
 | `last_used` | `0` | the daemon writes it. Of those with the same priority, the one used last is joined |
 
-A network with a password is never joined where it is open.
+A network with a password is never joined where it is open or has Enhanced Open.
 
 A file with an unknown field or an unusable value is not used and is left as it is. The
 daemon says so when it starts, with the name of the file and never with the password.
@@ -42,7 +42,7 @@ daemon says so when it starts, with the name of the file and never with the pass
 - **Owner and mode:** root, `0600`, in a directory with `0700`. The daemon sets this
   when it starts, whatever they were.
 - **After a join** the daemon writes the file again, under the same name, with all fields:
-  the security that it found, and `last_used`.
+  the security that it found, and `last_used`. `open` and `wpa3` stay as they are.
 - `stormwifi forget` removes it.
 - If two files are for the same network, the one that was changed last counts. The other is
   removed with the next change of the network or with `forget`.

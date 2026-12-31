@@ -2,6 +2,7 @@
 //! the one group that every station has to support.
 
 use crate::crypto::{hkdf_expand, hmac_sha256, kdf_sha256, same};
+use crate::ie::EXTENDED;
 use crate::{sys, Mac};
 use p256::elliptic_curve::bigint::{ArrayEncoding, U256};
 use p256::elliptic_curve::group::Group;
@@ -118,7 +119,7 @@ fn scalar(bytes: &[u8; 32]) -> Option<Scalar> {
     Option::from(Scalar::from_repr(*FieldBytes::from_slice(bytes)))
 }
 
-fn random_scalar() -> Scalar {
+pub(crate) fn random_scalar() -> Scalar {
     loop {
         let value = Scalar::from_okm(&sys::random::<48>().into());
         if value != Scalar::ZERO && value != Scalar::ONE {
@@ -127,7 +128,7 @@ fn random_scalar() -> Scalar {
     }
 }
 
-fn coordinates(point: &ProjectivePoint) -> [u8; 64] {
+pub(crate) fn coordinates(point: &ProjectivePoint) -> [u8; 64] {
     let encoded = point.to_affine().to_encoded_point(false);
     encoded.as_bytes()[1..].try_into().expect("two coordinates")
 }
@@ -198,7 +199,7 @@ impl Sae {
         out.extend_from_slice(&self.own_scalar.to_bytes());
         out.extend_from_slice(&self.own_element);
         if let (true, Some(token)) = (self.hashed, token) {
-            out.extend_from_slice(&[255, token.len() as u8 + 1, TOKEN_CONTAINER]);
+            out.extend_from_slice(&[EXTENDED, token.len() as u8 + 1, TOKEN_CONTAINER]);
             out.extend_from_slice(token);
         }
         out
@@ -209,7 +210,7 @@ impl Sae {
         let rest = body.get(2..).ok_or(SaeError::Malformed)?;
         let token = if self.hashed {
             match rest {
-                [255, length, TOKEN_CONTAINER, token @ ..]
+                [EXTENDED, length, TOKEN_CONTAINER, token @ ..]
                     if usize::from(*length) == token.len() + 1 =>
                 {
                     token

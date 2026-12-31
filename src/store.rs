@@ -93,7 +93,9 @@ impl Written {
             (Some(security), _) if !security.supported() => {
                 return Err("networks of this security are not joined");
             }
-            (Some(Security::Open), Some(_)) => return Err("an open network has no password"),
+            (Some(Security::Open | Security::EnhancedOpen), Some(_)) => {
+                return Err("an open network has no password")
+            }
             (Some(security), None) if security.takes_password() => {
                 return Err("the network needs a password");
             }

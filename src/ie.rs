@@ -10,6 +10,8 @@ pub const FAST_TRANSITION: u8 = 55;
 pub const TIMEOUT_INTERVAL: u8 = 56;
 pub const VENDOR: u8 = 221;
 pub const RSNX: u8 = 244;
+/// The next octet is the number.
+pub const EXTENDED: u8 = 255;
 
 /// Suite selectors: the OUI 00-0F-AC and the type.
 const OUI: u32 = 0x000f_ac00;
@@ -33,6 +35,11 @@ pub const AKM_OWE: u32 = OUI | 18;
 /// Whether the password goes through SAE.
 pub fn is_sae(akm: Option<u32>) -> bool {
     matches!(akm, Some(AKM_SAE | AKM_FT_SAE))
+}
+
+/// Whether the 4-way handshake proves that both sides have the password.
+pub fn is_psk(akm: Option<u32>) -> bool {
+    matches!(akm, Some(AKM_PSK | AKM_PSK_SHA256 | AKM_FT_PSK))
 }
 
 /// RSN capabilities.
@@ -163,6 +170,33 @@ pub fn with_pmkid(element: &[u8], name: &[u8; 16]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// In the OWE transition mode of the Wi-Fi Alliance a network is there twice, open and
+/// encrypted, and only the open one says its name. A vendor element of each has the address
+/// and the name of the other.
+const TWIN: [u8; 4] = [0x50, 0x6f, 0x9a, 0x1c];
+
+pub fn twin(elements_of: &[u8]) -> Option<([u8; 6], &[u8])> {
+    let body = elements(elements_of)
+        .filter(|(number, ..)| *number == VENDOR)
+        .find_map(|(_, body, _)| body.strip_prefix(&TWIN))?;
+    let (bssid, rest) = body.split_at_checked(6)?;
+    let (length, rest) = rest.split_first()?;
+    // The band and the channel may follow.
+    let name = rest.get(..usize::from(*length))?;
+    (1..=32)
+        .contains(&name.len())
+        .then_some((bssid.try_into().ok()?, name))
+}
+
+/// The elements without that one.
+pub fn without_twin(elements_of: &[u8]) -> Vec<u8> {
+    elements(elements_of)
+        .filter(|(number, body, _)| *number != VENDOR || !body.starts_with(&TWIN))
+        .flat_map(|(_, _, whole)| whole)
+        .copied()
+        .collect()
+}
+
 /// What a person sees of a network's protection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -192,7 +226,7 @@ impl Security {
 
     /// Whether this program can join.
     pub fn supported(self) -> bool {
-        self == Self::Open || self.takes_password()
+        matches!(self, Self::Open | Self::EnhancedOpen) || self.takes_password()
     }
 }
 
@@ -220,6 +254,9 @@ pub fn security(capability: u16, elements_of: &[u8]) -> Security {
         });
         return if wpa || capability & PRIVACY != 0 {
             Security::Legacy
+        } else if twin(elements_of).is_some() {
+            // It is there only for stations that cannot do better.
+            Security::EnhancedOpen
         } else {
             Security::Open
         };
@@ -256,6 +293,8 @@ pub struct Abilities {
     pub fast: bool,
     /// SAE in the form for a fast transition.
     pub ft_sae: bool,
+    /// Enhanced Open.
+    pub owe: bool,
 }
 
 /// How we will talk to one access point.
@@ -281,6 +320,8 @@ pub enum PlanError {
     NoPassword,
     /// The network is of a kind that this program does not join.
     Security,
+    /// Only the open half of an Enhanced Open network was heard.
+    Twin,
     /// The card lacks a cipher or a method that the network insists on.
     Card,
 }
@@ -306,13 +347,19 @@ pub fn plan(
             elements: Vec::new(),
         });
     }
-    if !kind.takes_password() {
+    if !kind.supported() {
         return Err(PlanError::Security);
     }
-    let password = password.ok_or(PlanError::NoPassword)?;
-    let rsn = find(elements_of, RSN)
-        .and_then(Rsn::parse)
-        .ok_or(PlanError::Security)?;
+    let owe = kind == Security::EnhancedOpen;
+    let password = match password {
+        _ if owe => "",
+        Some(password) => password,
+        None => return Err(PlanError::NoPassword),
+    };
+    let rsn = match find(elements_of, RSN) {
+        None if owe => return Err(PlanError::Twin),
+        body => body.and_then(Rsn::parse).ok_or(PlanError::Security)?,
+    };
     let can = |cipher: &u32| card.ciphers.contains(cipher);
     let pairwise = [
         CIPHER_GCMP_256,
@@ -336,22 +383,22 @@ pub fn plan(
     let takes_sae = card.sae && protected && !crate::crypto::is_raw_psk(password);
     let mobility: Option<[u8; 3]> =
         find(elements_of, MOBILITY_DOMAIN).and_then(|body| body.try_into().ok());
-    let order = if card.fast {
-        [AKM_FT_SAE, AKM_SAE, AKM_FT_PSK, AKM_PSK_SHA256, AKM_PSK]
-    } else {
-        [AKM_SAE, AKM_FT_SAE, AKM_PSK_SHA256, AKM_PSK, AKM_FT_PSK]
+    let order: &[u32] = match (owe, card.fast) {
+        (true, _) => &[AKM_OWE],
+        (_, true) => &[AKM_FT_SAE, AKM_SAE, AKM_FT_PSK, AKM_PSK_SHA256, AKM_PSK],
+        (_, false) => &[AKM_SAE, AKM_FT_SAE, AKM_PSK_SHA256, AKM_PSK, AKM_FT_PSK],
+    };
+    let usable = |akm: u32| match akm {
+        AKM_OWE => card.owe && protected,
+        AKM_SAE => takes_sae,
+        AKM_FT_SAE => takes_sae && card.ft_sae && mobility.is_some(),
+        AKM_FT_PSK => !sae_only && mobility.is_some(),
+        _ => !sae_only,
     };
     let akm = order
-        .into_iter()
-        .find(|akm| {
-            rsn.akms.contains(akm)
-                && match *akm {
-                    AKM_SAE => takes_sae,
-                    AKM_FT_SAE => takes_sae && card.ft_sae && mobility.is_some(),
-                    AKM_FT_PSK => !sae_only && mobility.is_some(),
-                    _ => !sae_only,
-                }
-        })
+        .iter()
+        .copied()
+        .find(|akm| rsn.akms.contains(akm) && usable(*akm))
         .ok_or(PlanError::Card)?;
     let sae = is_sae(Some(akm));
     let mobility = mobility.filter(|_| matches!(akm, AKM_FT_SAE | AKM_FT_PSK));
@@ -363,7 +410,7 @@ pub fn plan(
     if management.is_some() {
         capabilities |= MFP_CAPABLE;
     }
-    if sae {
+    if sae || owe {
         capabilities |= MFP_REQUIRED;
     }
     let mut body = vec![1, 0];
@@ -516,6 +563,60 @@ pub mod tests {
             plan(PRIVACY, &[], &card(), password, false),
             Err(PlanError::Security)
         );
+    }
+
+    /// The element of one half of a network, about the other.
+    pub fn twin_of(bssid: [u8; 6], name: &[u8]) -> Vec<u8> {
+        let mut body = [&TWIN[..], &bssid].concat();
+        body.push(name.len() as u8);
+        body.extend_from_slice(name);
+        [&[VENDOR, body.len() as u8], &body[..]].concat()
+    }
+
+    #[test]
+    fn enhanced_open() {
+        let card = Abilities {
+            owe: true,
+            ..card()
+        };
+        let air = rsn_of(&[CIPHER_CCMP_128], &[AKM_OWE], MFP_CAPABLE | MFP_REQUIRED);
+        // It does not matter whether there is a password.
+        for password in [None, Some("insert_password")] {
+            let plan = plan(PRIVACY, &air, &card, password, false).unwrap();
+            assert_eq!(plan.akm, Some(AKM_OWE));
+            assert_eq!(plan.management, Some(CIPHER_BIP_CMAC_128));
+            let ours = Rsn::parse(find(&plan.elements, RSN).unwrap()).unwrap();
+            assert_eq!(ours.akms, [AKM_OWE]);
+            assert_eq!(ours.capabilities, MFP_CAPABLE | MFP_REQUIRED);
+        }
+        let refused = |air: &[u8], card: &Abilities| plan(PRIVACY, air, card, None, false);
+        assert_eq!(refused(&air, &self::card()), Err(PlanError::Card));
+        // It always has protected management frames.
+        let bare = rsn_of(&[CIPHER_CCMP_128], &[AKM_OWE], 0);
+        assert_eq!(refused(&bare, &card), Err(PlanError::Card));
+    }
+
+    #[test]
+    fn the_open_half_of_an_encrypted_network() {
+        let there = [2, 0, 0, 0, 1, 1];
+        let element = twin_of(there, b"owe-cafe");
+        let air = [&[SSID, 4][..], b"cafe", &element, &[1, 1, 0x82]].concat();
+        assert_eq!(twin(&air), Some((there, &b"owe-cafe"[..])));
+        assert_eq!(security(0, &air), Security::EnhancedOpen);
+        let card = Abilities {
+            owe: true,
+            ..card()
+        };
+        assert_eq!(plan(0, &air, &card, None, false), Err(PlanError::Twin));
+        let plain = without_twin(&air);
+        assert_eq!(plain, [&[SSID, 4][..], b"cafe", &[1, 1, 0x82]].concat());
+        assert_eq!(security(0, &plain), Security::Open);
+        // Not a name, and cut.
+        assert_eq!(twin(&twin_of(there, b"")), None);
+        assert_eq!(twin(&twin_of(there, &[b'a'; 33])), None);
+        let mut cut = element[..element.len() - 1].to_vec();
+        cut[1] -= 1;
+        assert_eq!(twin(&cut), None);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! EAPOL-Key frames and the supplicant's side of the 4-way and the group key
 //! handshake, IEEE 802.11-2020 12.7.
 
-use crate::crypto::{aes_cmac, hmac_sha1, kdf_sha256, prf_sha1, same, unwrap};
+use crate::crypto::{aes_cmac, hmac_sha1, hmac_sha256, kdf_sha256, prf_sha1, same, unwrap};
 use crate::ft::{self, PointKey};
 use crate::ie::{self, elements, find_whole, with_pmkid};
 use crate::{sys, Mac};
@@ -106,12 +106,12 @@ fn descriptor_version(akm: u32) -> u16 {
 }
 
 fn integrity(akm: u32, kck: &[u8; 16], frame: &[u8]) -> [u8; 16] {
-    if akm == ie::AKM_PSK {
-        hmac_sha1(kck, &[frame])[..16]
-            .try_into()
-            .expect("16 of 20 bytes")
-    } else {
-        aes_cmac(kck, frame)
+    let cut = |code: &[u8]| code[..16].try_into().expect("16 bytes of more");
+    match akm {
+        ie::AKM_PSK => cut(&hmac_sha1(kck, &[frame])),
+        // RFC 8110, 4.4.
+        ie::AKM_OWE => cut(&hmac_sha256(kck, &[frame])),
+        _ => aes_cmac(kck, frame),
     }
 }
 
@@ -844,6 +844,7 @@ mod tests {
         let card = Abilities {
             ciphers: vec![ie::CIPHER_CCMP_128, ie::CIPHER_BIP_CMAC_128],
             sae: true,
+            owe: true,
             ..Abilities::default()
         };
         let plan = ie::plan(0x10, &beacon, &card, Some(password), false).unwrap();
@@ -881,7 +882,7 @@ mod tests {
 
     #[test]
     fn the_whole_handshake_for_each_akm() {
-        for akm in [ie::AKM_PSK, ie::AKM_PSK_SHA256, ie::AKM_SAE] {
+        for akm in [ie::AKM_PSK, ie::AKM_PSK_SHA256, ie::AKM_SAE, ie::AKM_OWE] {
             let (mut authenticator, mut supplicant) = sides(akm, "insert_password");
             assert!(!supplicant.complete() && !supplicant.password_doubted());
             let actions = join(&mut authenticator, &mut supplicant);
@@ -942,7 +943,7 @@ mod tests {
 
     #[test]
     fn a_lost_reply_goes_out_again_and_the_keys_stay() {
-        for akm in [ie::AKM_PSK, ie::AKM_PSK_SHA256, ie::AKM_SAE] {
+        for akm in [ie::AKM_PSK, ie::AKM_PSK_SHA256, ie::AKM_SAE, ie::AKM_OWE] {
             let (mut authenticator, mut supplicant) = sides(akm, "insert_password");
             let elements = supplicant.own_elements.clone();
             let actions = supplicant.receive(&authenticator.first()).unwrap();

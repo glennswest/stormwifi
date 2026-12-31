@@ -14,6 +14,7 @@ pub mod ie;
 pub mod lease;
 pub mod netlink;
 pub mod nl80211;
+pub mod owe;
 pub mod packet;
 pub mod radio;
 pub mod rfkill;

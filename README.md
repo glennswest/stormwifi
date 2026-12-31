@@ -14,12 +14,14 @@ no `iwd` and no C code.
 | Network | |
 |---|---|
 | Open | yes |
+| Enhanced Open (OWE) | yes, with group 19; also a network that is there both open and encrypted (transition mode), always by the encrypted half |
 | WPA2-Personal | yes: PSK and PSK-SHA256, with protected management frames if the network has them; a TKIP group key in a mixed network |
 | WPA3-Personal | yes: SAE with group 19, hash-to-element and hunting-and-pecking; also WPA2/WPA3 mixed networks, by WPA3 |
 | Hidden networks | yes, with `--hidden` |
-| Enterprise (802.1X), Enhanced Open (OWE), WEP, WPA with TKIP only | no; the list shows them as ones that cannot be joined |
+| Enterprise (802.1X), WEP, WPA with TKIP only | no; the list shows them as ones that cannot be joined |
 
 WPA3 needs a driver that leaves authentication to the daemon, as those on mac80211 do.
+Enhanced Open works with these too, and with one that joins by itself if it lists that kind.
 
 ## Use
 

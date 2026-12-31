@@ -96,6 +96,7 @@ const FEATURE_SAE: u32 = 1 << 5;
 /// Numbers of bits, in the list of the extended features.
 const EXTENDED_CONTROL_PORT: usize = 26;
 const EXTENDED_SAE_OFFLOAD: usize = 38;
+const EXTENDED_OWE_OFFLOAD: usize = 65;
 const EXTENDED_CONTROL_PORT_STATUS: usize = 48;
 const AUTH_OPEN: u32 = 0;
 const AUTH_FT: u32 = 2;
@@ -126,6 +127,8 @@ pub struct Card {
     pub reports_key_frames: bool,
     /// The driver does SAE and the handshake after it, from the password.
     pub sae_offload: bool,
+    /// The driver makes the key of Enhanced Open itself.
+    pub owe_offload: bool,
 }
 
 /// Who does SAE.
@@ -140,6 +143,12 @@ pub enum SaeBy {
 }
 
 impl Card {
+    /// Whether it can join with Enhanced Open. A driver that joins by itself has to say so:
+    /// if it fails, the open half of such a network is not taken instead.
+    pub fn owe(&self) -> bool {
+        self.takes_steps() || (self.abilities.owe && !self.owe_offload)
+    }
+
     /// Whether authentication and association are separate steps, which we take. If not,
     /// the driver does both.
     pub fn takes_steps(&self) -> bool {
@@ -173,6 +182,9 @@ pub struct Interface {
 pub struct Bss {
     pub bssid: Mac,
     pub ssid: Vec<u8>,
+    /// The name in the air, where that is another one: the encrypted half of an Enhanced
+    /// Open network has the name of the open half here above.
+    pub air_name: Option<Vec<u8>>,
     /// MHz.
     pub frequency: u32,
     /// dBm.
@@ -204,6 +216,12 @@ pub struct Event {
     pub bssid: Option<Mac>,
     /// The elements of the association response, where there is no frame.
     response: Vec<u8>,
+}
+
+impl Bss {
+    fn name(&self) -> &[u8] {
+        self.air_name.as_ref().unwrap_or(&self.ssid)
+    }
 }
 
 impl Event {
@@ -291,7 +309,7 @@ impl Join<'_> {
     fn base(&self) -> Attributes {
         on(self.interface)
             .bytes(attribute::MAC, &self.bss.bssid)
-            .bytes(attribute::SSID, &self.bss.ssid)
+            .bytes(attribute::SSID, self.bss.name())
             .u32(attribute::FREQUENCY, self.bss.frequency)
     }
 
@@ -569,7 +587,7 @@ impl Wifi {
             command::EXTERNAL_AUTH,
             &on(interface)
                 .u16(attribute::STATUS, status)
-                .bytes(attribute::SSID, &bss.ssid)
+                .bytes(attribute::SSID, bss.name())
                 .bytes(attribute::BSSID, &bss.bssid)
                 .maybe(pmkid, |all, pmkid| all.bytes(attribute::PMKID, pmkid)),
         )
@@ -723,6 +741,10 @@ fn add_to_card(card: &mut Card, answer: &[u8]) {
             attribute::CIPHER_SUITES => {
                 card.abilities.ciphers = data.chunks_exact(4).filter_map(number).collect()
             }
+            attribute::AKM_SUITES => {
+                let mut suites = data.chunks_exact(4).filter_map(number);
+                card.abilities.owe = suites.any(|akm| akm == ie::AKM_OWE);
+            }
             attribute::SUPPORTED_COMMANDS => {
                 card.commands = attributes(data)
                     .filter_map(|(_, command)| number(command))
@@ -737,6 +759,7 @@ fn add_to_card(card: &mut Card, answer: &[u8]) {
                         .is_some_and(|bits| (bits >> (bit % 8)) & 1 == 1)
                 };
                 card.sae_offload = has(EXTENDED_SAE_OFFLOAD);
+                card.owe_offload = has(EXTENDED_OWE_OFFLOAD);
                 card.plain_key_frames = has(EXTENDED_CONTROL_PORT);
                 card.reports_key_frames = has(EXTENDED_CONTROL_PORT_STATUS);
             }
@@ -764,6 +787,7 @@ fn bss(data: &[u8]) -> Option<Bss> {
             .filter(|_| named(&elements))
             .unwrap_or_default()
             .to_vec(),
+        air_name: None,
         frequency: get_u32(data, 2)?,
         signal,
         capability: get_u16(data, 5).unwrap_or(0),

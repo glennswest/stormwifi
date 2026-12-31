@@ -93,6 +93,10 @@ joined), `known`, `connected`, `access_points`, and of the strongest one `bssid`
 `security` is one of `open`, `wpa2`, `wpa3`, `wpa2-wpa3`, `legacy`, `enhanced-open`,
 `enterprise`, `other`.
 
+An Enhanced Open network in transition mode is there twice, open and encrypted. The list has
+it once, as `enhanced-open`, with the name of the open half. With a card that cannot do
+Enhanced Open it is `open`.
+
 ## Errors
 
 `code` is for programs and `message` for people.

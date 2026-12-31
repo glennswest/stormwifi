@@ -1,7 +1,7 @@
 //! Which network and which access point: decisions without a card.
 
 use crate::api::{quality, Name, Network, Networks};
-use crate::ie::{security, Security};
+use crate::ie::{self, security, Security};
 use crate::nl80211::{channel, Bss};
 use crate::store::Known;
 use crate::Mac;
@@ -17,12 +17,66 @@ pub fn kind(bss: &Bss) -> Security {
 }
 
 /// Whether the network in the air is the one that is stored. One that had a password is
-/// not joined without one, and one that had WPA3 alone is not joined with WPA2.
+/// not joined without one, one that had WPA3 alone is not joined with WPA2, and one that was
+/// encrypted without a password is not joined without encryption.
 pub fn fits(stored: Security, air: Security) -> bool {
-    if stored == Security::Open || air == Security::Open {
-        return stored == air;
+    match (stored, air) {
+        (Security::Open, Security::EnhancedOpen) => return true,
+        (Security::Open | Security::EnhancedOpen, _)
+        | (_, Security::Open | Security::EnhancedOpen) => return stored == air,
+        _ => {}
     }
     air.takes_password() && !(stored == Security::Wpa3 && air == Security::Wpa2)
+}
+
+/// Whether it is the open half of an Enhanced Open network, which is not joined.
+pub fn open_half(bss: &Bss) -> bool {
+    kind(bss) == Security::EnhancedOpen && ie::find(&bss.elements, ie::RSN).is_none()
+}
+
+/// Make one of the two halves of each Enhanced Open network in transition mode: the encrypted
+/// one, by the name that a person knows. The names that come back are those of encrypted
+/// halves that did not answer, as they have to be asked for. `owe`: the card can join them. If
+/// not, the open halves are open networks.
+pub fn pair(air: &mut Vec<Bss>, owe: bool) -> Vec<Vec<u8>> {
+    let is_open = |bss: &Bss| ie::find(&bss.elements, ie::RSN).is_none();
+    if !owe {
+        for bss in air.iter_mut().filter(|bss| is_open(bss)) {
+            bss.elements = ie::without_twin(&bss.elements);
+        }
+        return Vec::new();
+    }
+    let encrypted = |bss: &Bss| kind(bss) == Security::EnhancedOpen && !is_open(bss);
+    // What does not say its name is there again with it, if it answered.
+    air.retain(|bss| !(bss.ssid.is_empty() && encrypted(bss) && ie::twin(&bss.elements).is_some()));
+    for bss in air.iter_mut().filter(|bss| encrypted(bss)) {
+        if let Some((_, name)) = ie::twin(&bss.elements) {
+            let name = name.to_vec();
+            bss.air_name = Some(std::mem::replace(&mut bss.ssid, name));
+            // The name to ask for comes from the open half each time.
+            bss.hidden = false;
+        }
+    }
+    let heard: Vec<(Mac, Vec<u8>)> = air
+        .iter()
+        .filter(|bss| encrypted(bss))
+        .filter_map(|bss| Some((bss.bssid, bss.air_name.clone()?)))
+        .collect();
+    let mut missing: Vec<(i32, Vec<u8>)> = Vec::new();
+    air.retain(|bss| {
+        let Some((bssid, name)) = ie::twin(&bss.elements).filter(|_| is_open(bss)) else {
+            return true;
+        };
+        if heard.iter().any(|(mac, own)| *mac == bssid && own == name) {
+            return false;
+        }
+        if !missing.iter().any(|(_, other)| other == name) {
+            missing.push((bss.signal, name.to_vec()));
+        }
+        true
+    });
+    missing.sort_by_key(|(signal, _)| std::cmp::Reverse(*signal));
+    missing.into_iter().map(|(_, name)| name).collect()
 }
 
 /// Things that failed and are left alone for a while, longer each time.
@@ -89,7 +143,7 @@ pub fn scan_parts(slots: usize, names: &[Vec<u8>], from: usize) -> (Vec<Vec<Vec<
 }
 
 /// The access point for a network that a person asked for: the strongest that can be
-/// joined, and one that has just failed only without another. If none can be, the first
+/// joined, with Enhanced Open before an open one, and one that has just failed only without another. If none can be, the first
 /// that would have been taken, which has the reason.
 pub fn requested<'a>(
     air: &'a [Bss],
@@ -102,7 +156,8 @@ pub fn requested<'a>(
         .iter()
         .filter(|bss| bss.ssid == ssid && fits(kind(bss)))
         .collect();
-    found.sort_by_key(|bss| std::cmp::Reverse((!held(bss), bss.signal)));
+    let encrypted = |bss: &Bss| kind(bss) == Security::EnhancedOpen;
+    found.sort_by_key(|bss| std::cmp::Reverse((!held(bss), encrypted(bss), bss.signal)));
     let first = *found.first()?;
     // The step from a network with protection to an open one of that name is never ours.
     let open = kind(first) == Security::Open;
@@ -112,7 +167,8 @@ pub fn requested<'a>(
         .or(Some(first))
 }
 
-/// The access point to join by itself: by priority, then last use, then signal.
+/// The access point to join by itself: by priority, then last use, then Enhanced Open before
+/// an open one, then signal.
 pub fn automatic<'a>(
     known: &'a [Known],
     air: &'a [Bss],
@@ -125,7 +181,10 @@ pub fn automatic<'a>(
         .filter(|(known, bss)| {
             known.ssid() == bss.ssid && fits(known.security, kind(bss)) && !held(known, bss)
         })
-        .max_by_key(|(known, bss)| (known.priority, known.last_used, bss.signal))
+        .max_by_key(|(known, bss)| {
+            let encrypted = kind(bss) == Security::EnhancedOpen;
+            (known.priority, known.last_used, encrypted, bss.signal)
+        })
 }
 
 /// The access point of the same network to change to, if one is much better.
@@ -199,14 +258,15 @@ pub fn networks(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ie::tests::rsn_of;
-    use crate::ie::{AKM_PSK, AKM_SAE, CIPHER_CCMP_128};
+    use crate::ie::tests::{rsn_of, twin_of};
+    use crate::ie::{AKM_OWE, AKM_PSK, AKM_SAE, CIPHER_CCMP_128};
     use crate::store::tests::known;
 
     fn bss(number: u8, ssid: &str, security: Security, signal: i32) -> Bss {
         let akms: &[u32] = match security {
             Security::Wpa2 => &[AKM_PSK],
             Security::Wpa3 => &[AKM_SAE],
+            Security::EnhancedOpen => &[AKM_OWE],
             _ => &[],
         };
         let elements = if akms.is_empty() {
@@ -217,6 +277,7 @@ mod tests {
         Bss {
             bssid: [2, 0, 0, 0, number, 0],
             ssid: ssid.into(),
+            air_name: None,
             frequency: 2412,
             signal,
             capability: 0,
@@ -226,15 +287,82 @@ mod tests {
         }
     }
 
+    /// The two halves at one access point.
+    fn halves(number: u8, signal: i32, secret: &str) -> [Bss; 2] {
+        let mut open = bss(number, "cafe", Security::Open, signal);
+        let mut encrypted = bss(number, secret, Security::EnhancedOpen, signal);
+        encrypted.bssid[5] = 1;
+        encrypted.hidden = true;
+        open.elements = twin_of(encrypted.bssid, secret.as_bytes());
+        encrypted.elements.append(&mut twin_of(open.bssid, b"cafe"));
+        [open, encrypted]
+    }
+
+    #[test]
+    fn the_halves_of_a_network_are_one() {
+        let [open, encrypted] = halves(1, -50, "owe-1");
+        let mut unnamed = encrypted.clone();
+        unnamed.ssid.clear();
+        // The first scan has the open half, which says what to ask for.
+        let mut air = vec![open.clone(), unnamed.clone()];
+        assert_eq!(pair(&mut air, true), [b"owe-1"]);
+        assert_eq!(air, [open.clone()]);
+        let shown = networks(&air, &[], None, None);
+        assert_eq!((shown.networks.len(), shown.hidden), (1, 0));
+        assert_eq!(shown.networks[0].security, Security::EnhancedOpen);
+        // And the next one has both. Another access point did not answer yet.
+        let [other, _] = halves(2, -40, "owe-2");
+        let mut air = vec![open.clone(), unnamed, encrypted.clone(), other.clone()];
+        assert_eq!(pair(&mut air, true), [b"owe-2"]);
+        assert_eq!(air.len(), 2);
+        assert_eq!(
+            (air[0].bssid, &air[0].ssid[..]),
+            (encrypted.bssid, &b"cafe"[..])
+        );
+        assert_eq!(air[0].air_name.as_deref(), Some(&b"owe-1"[..]));
+        assert!(!air[0].hidden && air[1] == other);
+        // For a card that cannot, it is an open network.
+        let mut air = vec![open];
+        assert!(pair(&mut air, false).is_empty());
+        assert_eq!(kind(&air[0]), Security::Open);
+        // Another access point with the name of the encrypted half is not it.
+        let [open, mut encrypted] = halves(1, -50, "owe-1");
+        encrypted.bssid[5] = 9;
+        let mut air = vec![open, encrypted];
+        assert_eq!(pair(&mut air, true), [b"owe-1"]);
+        assert_eq!(air.len(), 2);
+    }
+
+    #[test]
+    fn enhanced_open_comes_before_open() {
+        let air = [
+            bss(1, "cafe", Security::Open, -30),
+            bss(2, "cafe", Security::EnhancedOpen, -70),
+        ];
+        let known = [known("cafe", Security::Open, 0, 1)];
+        let found = automatic(&known, &air, |_, _| false);
+        assert_eq!(found.unwrap().1.bssid, air[1].bssid);
+        let asked = |joinable: fn(&Bss) -> bool| {
+            requested(&air, b"cafe", |_| true, |_| false, joinable)
+                .unwrap()
+                .bssid
+        };
+        assert_eq!(asked(|_| true), air[1].bssid);
+        // If it cannot be joined, that is said, and the open one is not taken instead.
+        assert_eq!(asked(|bss| kind(bss) == Security::Open), air[1].bssid);
+    }
+
     #[test]
     fn a_network_does_not_get_weaker() {
-        use Security::{Enterprise, Open, Wpa2, Wpa2Wpa3, Wpa3};
+        use Security::{EnhancedOpen, Enterprise, Open, Wpa2, Wpa2Wpa3, Wpa3};
         for (stored, air) in [
             (Open, Open),
             (Wpa2, Wpa2),
             (Wpa2, Wpa3),
             (Wpa2Wpa3, Wpa2),
             (Wpa3, Wpa2Wpa3),
+            (Open, EnhancedOpen),
+            (EnhancedOpen, EnhancedOpen),
         ] {
             assert!(fits(stored, air), "{stored} {air}");
         }
@@ -244,6 +372,9 @@ mod tests {
             (Wpa3, Open),
             (Wpa3, Wpa2),
             (Wpa2, Enterprise),
+            (EnhancedOpen, Open),
+            (EnhancedOpen, Wpa2),
+            (Wpa2, EnhancedOpen),
         ] {
             assert!(!fits(stored, air), "{stored} {air}");
         }

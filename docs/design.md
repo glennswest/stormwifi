@@ -14,6 +14,7 @@ switches, signals and clients, and for the next deadline of an interface.
 | `ie` | the elements of beacons: what a network wants, and what is asked of it |
 | `sae` | WPA3's authentication |
 | `eapol` | the 4-way and the group key handshake |
+| `owe` | the key exchange of Enhanced Open |
 | `ft` | fast transition between access points: its keys and messages |
 | `crypto` | the key derivations, on the RustCrypto crates |
 | `nl80211`, `netlink`, `rtnl` | the kernel's interfaces for Wi-Fi, addresses and links |
@@ -22,7 +23,7 @@ switches, signals and clients, and for the next deadline of an interface.
 | `store` | the stored networks, a file for each ([networks.md](networks.md)) |
 | `api`, `client` | the socket's messages, and a client for them |
 
-`eapol`, `ft`, `sae`, `ie` and `select` do no input or output: they get bytes and say what to do.
+`eapol`, `ft`, `owe`, `sae`, `ie` and `select` do no input or output: they get bytes and say what to do.
 
 ## Joining
 
@@ -83,6 +84,27 @@ It asks nl80211 for its radios, and not `/sys`, where StormKernel shows none. It
 the family is there, so that looking does not load the kernel's Wi-Fi modules.
 It hears of devices from the kernel (`NETLINK_KOBJECT_UEVENT`) and looks by itself every 5 seconds.
 
+## Enhanced Open
+
+The association request has our public key and the answer the access point's (RFC 8110, with
+group 19). The key from both goes into the usual 4-way handshake. Each join has a new one. It
+keeps out who only listens; nothing proves who the access point is.
+
+In transition mode an access point is there twice: open, and encrypted without its name. A
+vendor element of each names the other. After a part of a scan that found open halves, the
+daemon has the kernel ask for the names of the encrypted ones, once in each scan, for as many
+as the card takes at once, the strongest first. It then drops the open half and knows the
+encrypted one by the name of the open one. If the encrypted half does not answer, the network
+is not joined, as joining the open one is what an attacker would want.
+
+A network that was stored as open is joined by Enhanced Open where that is there, and stays
+stored as open, since not all of its access points need to have it. One that was new with
+Enhanced Open is never joined without. While connected with it, the daemon does not change to
+an open access point.
+
+A driver that joins by itself has to list the AKM; otherwise these networks are open ones for
+it, or cannot be joined. One that makes the key itself (`OWE_OFFLOAD`) is not used for it.
+
 ## Changing to another access point
 
 Below `--roam-below` the daemon looks for an access point of the same network that is 8 dB
@@ -117,6 +139,6 @@ tests, as the access point.
 
 ## What is absent
 
-Filed as a `gap` issue: Enhanced Open. Enterprise networks are to be an issue of their own.
-Also open: the WPA3 Transition Disable KDE is ignored (#10), and SAE's `crypto-bigint`
+Enterprise networks are to be an issue of their own.
+Enhanced Open has no groups but 19, and no cached keys. Also open: the WPA3 Transition Disable KDE is ignored (#10), and SAE's `crypto-bigint`
 (via `p256` 0.13) has RUSTSEC-2026-0387 (#9).

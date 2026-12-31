@@ -73,4 +73,10 @@ come through after each. In `fast-transition-refused` the second access point ca
 key, and the daemon must join it in full: once because the two do not know each other, so it
 refuses, and once because the first does not answer it, so it is silent for too long.
 
+`enhanced-open` joins a network with OWE alone, and expects that it is not joined when it is
+open the next time. `enhanced-open-transition` has a network that was stored as open, then two
+access points with both halves. The daemon must be at the encrypted half each time: by itself,
+as a new network, after a move to the other access point, and after a start. With the open half
+alone it must not join.
+
 The radios are simulated: neither says anything about a real card, its driver or its firmware.
