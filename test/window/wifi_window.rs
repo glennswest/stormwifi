@@ -170,8 +170,8 @@ fn the_page_is_used() {
     let switch = AccessibleRole::Switch;
 
     // It is in the sidebar, and its network has a picture of its signal.
-    assert_eq!(s.app.window.get_page_title(), "Wi-Fi");
     s.until("the network", |s| s.has(button, "lab-wpa2"));
+    assert_eq!(s.app.window.get_page_title(), "Wi-Fi");
     assert!(s.has(AccessibleRole::Tab, "Wi-Fi"));
     let rows = &s.app.state.rows;
     let row = rows.iter().find(|row| row.title == "lab-wpa2").unwrap();
@@ -196,7 +196,7 @@ fn the_page_is_used() {
         address.is_some_and(|text| text.starts_with("10.77.0."))
     });
     for title in ["Gateway", "DNS", "Speed", "Signal", "Channel", "Security"] {
-        assert!(s.subtitle(title).is_some(), "no {title}");
+        s.until(title, |s| s.subtitle(title).is_some());
     }
     s.picture("4-connected");
 

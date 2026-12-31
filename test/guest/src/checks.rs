@@ -1117,7 +1117,11 @@ fn settings_window(lab: &mut Lab) -> Result<()> {
     lab.points[0].start("lab-wpa2", WPA2)?;
     lab.points[1].start("lab-attic", &format!("{WPA3}\nignore_broadcast_ssid=1"))?;
     let output = Command::new("/bin/settings-window")
-        .args(["--exact", "app::wifi_window::the_page_is_used", "--nocapture"])
+        .args([
+            "--exact",
+            "app::wifi_window::the_page_is_used",
+            "--nocapture",
+        ])
         .env("HOME", "/tmp")
         .env("STORMWIFI_PICTURES", "/var/lib/pictures")
         .env("STORMWIFI_PASSWORD", PASSWORD)
