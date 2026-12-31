@@ -1,5 +1,6 @@
 [workspace]
-members = [".", "settings", "test/guest"]
+# The package here is a member by itself. Naming it with "." would undo `exclude`.
+members = ["settings", "test/guest"]
 exclude = ["tmp"]
 
 [workspace.package]
