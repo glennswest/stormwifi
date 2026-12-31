@@ -69,7 +69,8 @@ is known to see the loss.
 `fast-transition` moves the daemon from one access point to the other and back, with FT-PSK
 and with FT-SAE in both ways to the password element. hostapd writes a line for each whole
 4-way handshake, and there must be none for a transition. Traffic and a new group key must
-come through after each. In `fast-transition-refused` the access points do not know each
-other, so the second one cannot get the key, and the daemon must join it in full.
+come through after each. In `fast-transition-refused` the second access point cannot get the
+key, and the daemon must join it in full: once because the two do not know each other, so it
+refuses, and once because the first does not answer it, so it is silent for too long.
 
 The radios are simulated: neither says anything about a real card, its driver or its firmware.

@@ -95,8 +95,8 @@ If both are in one mobility domain (802.11r), it is a fast transition over the a
    and the daemon keeps that key in memory for as long as the access point says.
 2. To change, the daemon authenticates with the new access point by that key (`AUTHTYPE_FT`)
    and associates. The new keys come with the answer, so there is no SAE and no handshake.
-3. If the new access point refuses, does not answer, or its answer is not right, the same
-   access point is joined in full.
+3. If the new access point refuses, or its answer is not right, the same access point is
+   joined in full. If it does not answer, the kernel forgets it, so the daemon scans first.
 
 The answer has a MIC, and what the beacon said must be what is in it. After a connection was
 lost, the next join is a whole one. With a driver that joins by itself, or `--driver-joins`,

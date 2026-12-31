@@ -14,8 +14,9 @@ use stormwifi::{sys, Mac};
 pub const BRIDGE: &str = "br0";
 /// The end of the cable at the bridge.
 const PLUG: &str = "plug";
-/// The Ethernet type of the messages between access points.
-const KEY_HOLDERS: u16 = 0x890d;
+/// The Ethernet types of the messages between access points: that of 802.11 (0x890d), and the
+/// one for a maker's own (0x88b7), by which hostapd asks for keys.
+const KEY_HOLDERS: [u16; 2] = [0x890d, 0x88b7];
 
 const NEW_LINK: u16 = 16;
 /// NLM_F_CREATE | NLM_F_EXCL.
@@ -104,8 +105,8 @@ fn radio_address(radio: &str) -> std::io::Result<Mac> {
         .ok_or_else(|| std::io::ErrorKind::InvalidData.into())
 }
 
-fn listen(interface: &str) -> std::io::Result<OwnedFd> {
-    let protocol = KEY_HOLDERS.to_be();
+fn listen(interface: &str, protocol: u16) -> std::io::Result<OwnedFd> {
+    let protocol = protocol.to_be();
     // SAFETY: plain system calls; sockaddr_ll is plain numbers, and the whole of it is given.
     unsafe {
         let socket = sys::owned(libc::socket(
@@ -131,7 +132,8 @@ pub fn relay(interfaces: &[&str]) -> Result<()> {
     let ends = apart(|| {
         interfaces
             .iter()
-            .map(|interface| listen(&far_end(interface)))
+            .flat_map(|interface| KEY_HOLDERS.map(|protocol| (far_end(interface), protocol)))
+            .map(|(end, protocol)| listen(&end, protocol))
             .collect::<std::io::Result<Vec<_>>>()
     })
     .at("the relay")?;
@@ -141,7 +143,13 @@ pub fn relay(interfaces: &[&str]) -> Result<()> {
         while let Ok(ready) = sys::poll(&wanted, -1) {
             for (from, end) in ends.iter().enumerate().filter(|(at, _)| ready[*at]) {
                 while let Ok(Some(count @ 1..)) = sys::read(end, &mut buffer) {
-                    for (_, other) in ends.iter().enumerate().filter(|(to, _)| *to != from) {
+                    // Each cable has one end for each type, side by side.
+                    let types = KEY_HOLDERS.len();
+                    let others = ends
+                        .iter()
+                        .enumerate()
+                        .filter(|(to, _)| to / types != from / types && to % types == from % types);
+                    for (_, other) in others {
                         // SAFETY: the pointer and the length are of `buffer`. One that is
                         // lost is asked for again.
                         unsafe { libc::send(other.as_raw_fd(), buffer.as_ptr().cast(), count, 0) };

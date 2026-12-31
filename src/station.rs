@@ -938,6 +938,19 @@ impl Station {
         self.start(link.profile, link.bss, link.previous, system, now);
     }
 
+    /// The fast transition had no answer. The kernel has then forgotten the access point, so
+    /// only a scan leads to it again. That join is a whole one, and nothing is held against
+    /// the access point: it may have waited for our key itself.
+    fn look_again(&mut self, system: &mut System, now: Instant) {
+        let Some(link) = self.link.take() else { return };
+        self.log("no fast transition: the access point does not answer");
+        self.tell_kernel(&link, system);
+        self.kept = Some((link.bss.ssid.clone(), now + KEEP_ADDRESS));
+        self.changes.status = true;
+        self.scan_wait = FIRST_SCAN;
+        self.next_scan = Some(now);
+    }
+
     /// Joining failed, or the connection is over.
     fn fail(&mut self, code: ErrorCode, message: String, system: &mut System, now: Instant) {
         let Some(link) = self.link.take() else { return };
@@ -1080,7 +1093,7 @@ impl Station {
             }
             (command::ASSOCIATE, Phase::Associate) if steps && ours => {
                 if event.timed_out && link.transition.is_some() {
-                    self.join_in_full("the access point does not answer", system, now);
+                    self.look_again(system, now);
                 } else if event.timed_out {
                     self.fail(
                         ErrorCode::Timeout,
@@ -1395,7 +1408,7 @@ impl Station {
         let steps = self.steps(system);
         let Some(link) = &mut self.link else { return };
         if event.timed_out && link.transition.is_some() {
-            return self.join_in_full("the access point does not answer", system, now);
+            return self.look_again(system, now);
         }
         if event.timed_out {
             let failure = if link.phase == Phase::Confirm {
@@ -1906,6 +1919,9 @@ impl Station {
 
     fn too_late(&mut self, system: &mut System, now: Instant) {
         let Some(link) = &self.link else { return };
+        if link.transition.is_some() {
+            return self.look_again(system, now);
+        }
         let doubted = !ie::is_sae(link.plan.akm)
             && link
                 .supplicant

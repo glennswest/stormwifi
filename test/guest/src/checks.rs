@@ -529,7 +529,7 @@ fn hidden(lab: &mut Lab) -> Result<()> {
 /// The fourth message of the first handshake does not arrive, and the access point asks for
 /// it again. It cannot read an encrypted one, and gets one that it can.
 fn lost_fourth(lab: &mut Lab) -> Result<()> {
-    let fast = format!("{FT_PSK}\n{}", domain(&lab.points[0], &[]));
+    let fast = format!("{FT_PSK}\n{}", domain(&lab.points[0], &[], "5a"));
     for (ssid, lines, akm) in [
         ("lab-wpa2", WPA2, AKM_PSK),
         ("lab-wpa3", WPA3, AKM_SAE),
@@ -690,10 +690,10 @@ fn roam(lab: &mut Lab) -> Result<()> {
     Ok(())
 }
 
-/// The lines of an access point of a mobility domain that knows these others.
-fn domain(own: &AccessPoint, others: &[&AccessPoint]) -> String {
-    // The key between access points, only of this guest.
-    let key = "5a".repeat(32); // notsecret
+/// The lines of an access point of a mobility domain that knows these others. `octet`: what
+/// the key between them is made of, only in this guest.
+fn domain(own: &AccessPoint, others: &[&AccessPoint], octet: &str) -> String {
+    let key = octet.repeat(32); // notsecret
     let mut lines = format!(
         "mobility_domain=a1b2\nft_over_ds=0\nnas_identifier={}.lab",
         own.interface
@@ -721,8 +721,8 @@ fn fast_transition(lab: &mut Lab) -> Result<()> {
         (FT_SAE, AKM_FT_SAE),
         (hashed.as_str(), AKM_FT_SAE),
     ] {
-        let [first, second] =
-            [(0, 1), (1, 0)].map(|(own, other)| domain(&lab.points[own], &[&lab.points[other]]));
+        let [first, second] = [(0, 1), (1, 0)]
+            .map(|(own, other)| domain(&lab.points[own], &[&lab.points[other]], "5a"));
         let rekey = "wpa_group_rekey=3";
         lab.points[0].start("lab-fast", &format!("{lines}\n{first}\n{rekey}"))?;
         join("lab-fast", PASSWORD)?;
@@ -769,10 +769,19 @@ fn fast_transition(lab: &mut Lab) -> Result<()> {
     Ok(())
 }
 
-/// The second access point does not know the first, so it cannot get the key.
+/// The second access point cannot get the key: it does not know the first, or the first does
+/// not answer it, because they have different keys. Then it is silent for too long.
 fn fast_transition_refused(lab: &mut Lab) -> Result<()> {
-    for (lines, akm) in [(FT_PSK, AKM_FT_PSK), (FT_SAE, AKM_FT_SAE)] {
-        let [first, second] = [0, 1].map(|own| domain(&lab.points[own], &[]));
+    for (lines, akm, silent) in [
+        (FT_PSK, AKM_FT_PSK, false),
+        (FT_SAE, AKM_FT_SAE, false),
+        (FT_PSK, AKM_FT_PSK, true),
+        (FT_SAE, AKM_FT_SAE, true),
+    ] {
+        let [first, second] = [(0, 1, "5a"), (1, 0, "a5")].map(|(own, other, octet)| {
+            let other = &lab.points[other];
+            domain(&lab.points[own], &[other][usize::from(!silent)..], octet)
+        });
         lab.points[0].start("lab-fast", &format!("{lines}\n{first}"))?;
         join("lab-fast", PASSWORD)?;
         lab.points[1].start("lab-fast", &format!("{lines}\n{second}\nchannel=6"))?;
@@ -1034,7 +1043,7 @@ fn driver_joins(lab: &mut Lab) -> Result<()> {
     lab.join_one("lab-open", "", None)?;
     forget_all()?;
     // A network with nothing else than the kind for a fast transition.
-    let fast = format!("{FT_PSK}\n{}", domain(&lab.points[0], &[]));
+    let fast = format!("{FT_PSK}\n{}", domain(&lab.points[0], &[], "5a"));
     lab.join_one("lab-fast", &fast, Some(AKM_FT_PSK))?;
     forget_all()?;
     // The driver cannot join WPA3 for us, so the stronger access point is passed over.
