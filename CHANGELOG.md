@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-31
+
 ### 2026-12-30
 - **feat:** WPA3 on cards whose driver joins by itself (full-MAC): the driver does it from the password (`SAE_OFFLOAD`), or asks the daemon for the authentication (`EXTERNAL_AUTH`). Tested against a kernel that the unit tests play, not on such a card (#5).
 - **fix:** `--wait-for-card` asks nl80211 for a radio. It looked in `/sys`, where StormKernel shows none, so the service would have waited forever there (#28).
