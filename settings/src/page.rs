@@ -59,12 +59,13 @@ fn state(state: State) -> &'static str {
     }
 }
 
+/// Icons of the page's own: no icon theme has to have them.
 fn icon(quality: u8) -> &'static str {
     match quality {
-        75.. => "network-wireless-signal-excellent",
-        50.. => "network-wireless-signal-good",
-        25.. => "network-wireless-signal-ok",
-        _ => "network-wireless-signal-weak",
+        75.. => "/usr/share/stormsettings/pages/wifi/signal-excellent.svg",
+        50.. => "/usr/share/stormsettings/pages/wifi/signal-good.svg",
+        25.. => "/usr/share/stormsettings/pages/wifi/signal-ok.svg",
+        _ => "/usr/share/stormsettings/pages/wifi/signal-weak.svg",
     }
 }
 

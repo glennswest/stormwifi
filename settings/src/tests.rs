@@ -285,10 +285,13 @@ fn the_networks_in_reach() {
     };
     let home = networks("home");
     assert_eq!(home.subtitle, "Known · WPA2 · 80 %");
-    assert_eq!(home.icon, "network-wireless-signal-excellent");
+    let icon = |name: &str| format!("/usr/share/stormsettings/pages/wifi/signal-{name}.svg");
+    assert_eq!(home.icon, icon("excellent"));
     assert_eq!(networks("cafe").subtitle, "Open · 60 %");
-    assert_eq!(networks("new").icon, "network-wireless-signal-weak");
+    assert_eq!(networks("cafe").icon, icon("good"));
+    assert_eq!(networks("new").icon, icon("weak"));
     let office = networks("office");
+    assert_eq!(office.icon, icon("ok"));
     assert!(!office.enabled && !office.clickable);
 }
 

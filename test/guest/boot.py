@@ -9,7 +9,7 @@ from pathlib import Path
 def main():
     image, code, variables, log, limit = sys.argv[1:]
     command = [
-        "qemu-system-x86_64", "-machine", "q35,accel=kvm:tcg", "-cpu", "max", "-m", "1024", "-smp", "2",
+        "qemu-system-x86_64", "-machine", "q35,accel=kvm:tcg", "-cpu", "max", "-m", "2048", "-smp", "2",
         "-display", "none", "-monitor", "none", "-nodefaults", "-serial", "stdio",
         "-drive", f"if=pflash,format=raw,readonly=on,file={code}",
         "-drive", f"if=pflash,format=raw,file={variables}",

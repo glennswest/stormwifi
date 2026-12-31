@@ -79,4 +79,14 @@ access points with both halves. The daemon must be at the encrypted half each ti
 as a new network, after a move to the other access point, and after a start. With the open half
 alone it must not join.
 
+`airplane-mode` has a Bluetooth controller as well, which the kernel's `hci_vhci` simulates. Its
+switch must stay on when Wi-Fi alone goes off, and go off and on with airplane mode.
+
+`settings-window` uses the Wi-Fi page in the window of the Settings app: a wrong and a right
+password, the details, a known network, a hidden one, both switches, and forgetting. The app is
+built from the commit that `settings/Cargo.toml` names, with `test/window/wifi_window.rs` put into
+it, because its window can be tested only from inside. It finds the page as installed, and clicks
+and types at the window, which is drawn without a screen: Wayland and the desktop are not in it.
+The pictures it takes come out of the build in `guest-out/pictures`.
+
 The radios are simulated: neither says anything about a real card, its driver or its firmware.

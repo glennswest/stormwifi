@@ -948,14 +948,52 @@ fn switches(lab: &mut Lab) -> Result<()> {
     forget_all()
 }
 
-/// Radios of every kind. The guest has only Wi-Fi, so that is what is seen here.
+/// A Bluetooth controller that the kernel simulates, for as long as the file is open.
+fn bluetooth() -> Result<fs::File> {
+    // A packet for the driver itself: a controller of the ordinary kind.
+    const CREATE: [u8; 2] = [0xff, 0];
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/vhci")
+        .at("/dev/vhci")?;
+    file.write_all(&CREATE).at("a Bluetooth controller")?;
+    Ok(file)
+}
+
+/// Whether the switch of the Bluetooth controller is off, as the kernel has it.
+fn bluetooth_is_off() -> Result<bool> {
+    for entry in fs::read_dir("/sys/class/rfkill").at("/sys/class/rfkill")? {
+        let path = entry.at("/sys/class/rfkill")?.path();
+        let read = |name: &str| fs::read_to_string(path.join(name)).at(name);
+        if read("type")?.trim() == "bluetooth" {
+            return Ok(read("soft")?.trim() == "1");
+        }
+    }
+    Err("there is no Bluetooth switch".into())
+}
+
+fn expect_bluetooth(off: bool) -> Result<()> {
+    ensure(bluetooth_is_off()? == off, || {
+        format!("Bluetooth is {}", if off { "still on" } else { "off" })
+    })
+}
+
+/// Radios of every kind: Wi-Fi and Bluetooth.
 fn airplane(lab: &mut Lab) -> Result<()> {
+    let _controller = bluetooth()?;
+    expect_bluetooth(false)?;
+    // Wi-Fi alone leaves it on.
+    cli(&["radio", "off"], "")?;
+    expect_bluetooth(false)?;
+    cli(&["radio", "on"], "")?;
     lab.join_one("lab-wpa2", WPA2, Some(AKM_PSK))?;
     cli(&["airplane", "on"], "")?;
     let status = until("airplane mode", 5, |status| status.state == State::Blocked)?;
     ensure(status.airplane && status.blocked.soft, || {
         format!("{status:?}")
     })?;
+    expect_bluetooth(true)?;
     // The daemon starts again and still knows.
     lab.start_daemon(&[])?;
     let status = self::status()?;
@@ -964,6 +1002,7 @@ fn airplane(lab: &mut Lab) -> Result<()> {
     })?;
     cli(&["airplane", "off"], "")?;
     ensure(!self::status()?.airplane, || "it stays on".into())?;
+    expect_bluetooth(false)?;
     lab.points[0].start("lab-wpa2", WPA2)?;
     until("the connection", 30, |status| is_on(status, "lab-wpa2"))?;
     traffic(&lab.points[0])?;
@@ -1070,6 +1109,33 @@ fn settings_page(lab: &mut Lab) -> Result<()> {
     page.until("end of it", |view| !has(stored.clone())(view))?;
     ensure(known()?.is_empty(), || "it is still stored".into())?;
     page.close()
+}
+
+/// The page in the window of the Settings app, used with the pointer and the keyboard
+/// (test/window/wifi_window.rs). The window is the app's own, drawn without a screen.
+fn settings_window(lab: &mut Lab) -> Result<()> {
+    lab.points[0].start("lab-wpa2", WPA2)?;
+    lab.points[1].start("lab-attic", &format!("{WPA3}\nignore_broadcast_ssid=1"))?;
+    let output = Command::new("/bin/settings-window")
+        .args(["--exact", "app::wifi_window::the_page_is_used", "--nocapture"])
+        .env("HOME", "/tmp")
+        .env("STORMWIFI_PICTURES", "/var/lib/pictures")
+        .env("STORMWIFI_PASSWORD", PASSWORD)
+        .env("STORMWIFI_WRONG_PASSWORD", OTHER)
+        .output()
+        .at("settings-window")?;
+    let text = [output.stdout, output.stderr].concat();
+    let text = String::from_utf8_lossy(&text);
+    // A name that no test has would pass as well.
+    ensure(output.status.success() && text.contains("1 passed"), || {
+        format!("{}: {text}", output.status)
+    })?;
+    for (point, ssid, akm) in [(0, "lab-wpa2", AKM_PSK), (1, "lab-attic", AKM_SAE)] {
+        ensure(lab.points[point].log().contains("AP-STA-CONNECTED"), || {
+            format!("{ssid} ({akm}) was not joined")
+        })?;
+    }
+    ensure(known()?.is_empty(), || "a network is still stored".into())
 }
 
 /// Switch one radio off or on, and leave the others. The kernel numbers the switches of
@@ -1445,7 +1511,7 @@ pub fn first_boot() -> Result<bool> {
 
 pub fn second_boot() -> Result<bool> {
     let mut lab = Lab::new()?;
-    let checks: [(&str, Check); 32] = [
+    let checks: [(&str, Check); 33] = [
         ("network-file-after-restart", network_file_again),
         ("scan", scan),
         ("open", open),
@@ -1474,6 +1540,7 @@ pub fn second_boot() -> Result<bool> {
         ("radio-and-disconnect", switches),
         ("airplane-mode", airplane),
         ("settings-page", settings_page),
+        ("settings-window", settings_window),
         ("one-radio-off", one_switch),
         ("driver-joins", driver_joins),
         ("priority", priority),

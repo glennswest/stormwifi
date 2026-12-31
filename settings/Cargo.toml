@@ -11,7 +11,7 @@ name = "wifi-page"
 path = "src/main.rs"
 
 [dependencies]
-stormsettings-api = { git = "https://github.com/glennswest/stormsettings.git", rev = "09bee9b080746731230d453827aedfd1caa8efa8" }
+stormsettings-api = { git = "https://github.com/glennswest/stormsettings.git", rev = "4b97afcae7e1b72f4e7f8cc05485e1df7d4fb506" }
 stormwifi = { path = ".." }
 
 [dev-dependencies]

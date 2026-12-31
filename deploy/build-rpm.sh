@@ -37,6 +37,7 @@ page=$stage/usr/share/stormsettings/pages/wifi
 "$stormrt/bin/stormrt-ld" check "$programs/wifi-page"
 install -D -m 755 "$programs/wifi-page" "$page/wifi-page"
 install -D -m 644 settings/manifest.toml "$page/manifest.toml"
+install -m 644 settings/icons/signal-*.svg "$page/"
 system=$stage/usr/lib/systemd/system
 install -D -m 644 packaging/stormwifid.service "$system/stormwifid.service"
 # Images are put together from packages alone, so the package itself says that it is started.

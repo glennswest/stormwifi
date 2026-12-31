@@ -116,7 +116,16 @@ fn prepare() -> Result<u32> {
     mount(&state_partition()?, "/var/lib", "ext4")?;
     people()?;
     for module in [
-        "rfkill", "libarc4", "cfg80211", "mac80211", "llc", "stp", "bridge", "veth",
+        "rfkill",
+        "libarc4",
+        "cfg80211",
+        "mac80211",
+        "llc",
+        "stp",
+        "bridge",
+        "veth",
+        "bluetooth",
+        "hci_vhci",
     ] {
         load(module, "")?;
     }

@@ -60,7 +60,7 @@ for line in "${packages[@]}"; do
   (cd "$work/rpm" && cpio -idmu --quiet < <(rpm2cpio ../one.rpm))
 done
 modules=$work/rpm/lib/modules/$LINUX.x86_64
-for name in rfkill libarc4 cfg80211 mac80211 mac80211_hwsim llc stp bridge veth; do
+for name in rfkill libarc4 cfg80211 mac80211 mac80211_hwsim llc stp bridge veth bluetooth hci_vhci; do
   xz -dc "$(find "$modules" -name "$name.ko.xz" | head -1)" >"$work/tree/modules/$name.ko"
 done
 git clone --quiet --filter=blob:none --no-checkout https://github.com/glennswest/stormshell-admin.git "$work/admin"
@@ -83,7 +83,38 @@ ln -s rustysd "$work/tree/usr/bin/systemctl"
 ln -s rustysd "$work/tree/usr/bin/journalctl"
 install -m 755 "$release/stormwifi-guest" "$work/tree/init"
 install -m 755 "$work/rpm/usr/bin/hostapd" "$work/rpm/usr/bin/hostapd_cli" "$work/tree/bin/"
-for program in "$work/tree/init" "$work/tree/bin/"{rustysd,hostapd,hostapd_cli}; do
+
+echo "== the window of Settings =="
+# The Settings app at the commit whose page API our page has, with our test in it. Its window's
+# tests are inside the app, so ours goes there too.
+settings=$(sed -n 's/^stormsettings-api = .*rev = "\([0-9a-f]\{40\}\)".*/\1/p' settings/Cargo.toml)
+git clone --quiet https://github.com/glennswest/stormsettings.git "$work/settings"
+git -C "$work/settings" checkout --quiet --detach "$settings"
+cp test/window/wifi_window.rs "$work/settings/crates/stormsettings/src/"
+printf '\n#[cfg(test)]\n#[path = "wifi_window.rs"]\nmod wifi_window;\n' >>"$work/settings/crates/stormsettings/src/app.rs"
+(
+  cd "$work/settings"
+  # The app keeps what the test finds its controls by in a debug build only.
+  CARGO_TARGET_DIR=$work/settings/target CARGO_PROFILE_DEV_OPT_LEVEL=1 CARGO_PROFILE_DEV_DEBUG=0 \
+    cargo test --locked --package stormsettings --bin stormsettings --no-run --message-format=json-render-diagnostics
+) >"$work/settings.json"
+window=$(python3 -c '
+import json, sys
+found = [one["executable"] for one in map(json.loads, sys.stdin) if one.get("executable") and one["target"]["name"] == "stormsettings"]
+print(found[-1])' <"$work/settings.json")
+install -m 755 "$window" "$work/tree/bin/settings-window"
+strip "$work/tree/bin/settings-window"
+# What it draws with: a font, and the icons of the desktop.
+font=google-noto-sans-vf-fonts
+rpm -q --quiet "$font" || sudo -n dnf -y -q install "$font"
+mkdir -p "$work/tree/usr/share/fonts" "$work/tree/usr/share/icons"
+rpm -ql "$font" | grep '\.ttf$' | xargs -I{} cp {} "$work/tree/usr/share/fonts/"
+desktop=$(sed -n 's/^stormdesk-theme = .*rev = "\([0-9a-f]\{40\}\)".*/\1/p' "$work/settings/Cargo.toml")
+git clone --quiet --filter=blob:none --no-checkout https://github.com/glennswest/stormdesk.git "$work/desktop"
+git -C "$work/desktop" checkout --quiet "$desktop" -- assets/icons/stormdesk
+cp -r "$work/desktop/assets/icons/stormdesk" "$work/tree/usr/share/icons/"
+
+for program in "$work/tree/init" "$work/tree/bin/"{rustysd,hostapd,hostapd_cli,settings-window}; do
   libraries=$(LD_LIBRARY_PATH=$work/rpm/usr/lib64 ldd "$program")
   if grep "not found" <<<"$libraries"; then exit 1; fi
   grep -o '/[^ ]*' <<<"$libraries" | sort -u | while read -r library; do
@@ -97,7 +128,7 @@ python3 test/guest/initramfs.py "$work/tree" "$work/initramfs"
 
 echo "== the disk =="
 # 1 MiB, the EFI system partition, the state, and 1 MiB for the second table.
-esp_mib=128
+esp_mib=512
 state_mib=32
 image=$out/stormwifi-guest.raw
 truncate -s $((esp_mib + state_mib + 2))M "$image"
@@ -134,5 +165,11 @@ echo "== the boot =="
 cp --sparse=always "$image" "$work/boot.raw"
 ovmf=/usr/share/edk2/ovmf
 cp $ovmf/OVMF_VARS.fd "$work/vars.fd"
-python3 test/guest/boot.py "$work/boot.raw" $ovmf/OVMF_CODE.fd "$work/vars.fd" "$out/serial.log" 1500
+verdict=0
+python3 test/guest/boot.py "$work/boot.raw" $ovmf/OVMF_CODE.fd "$work/vars.fd" "$out/serial.log" 1500 || verdict=$?
+# The pictures of the window, also of a test that failed.
+dd if="$work/boot.raw" of="$work/state" bs=1M skip=$((1 + esp_mib)) count=$state_mib status=none
+debugfs -R "rdump /pictures $out" "$work/state" 2>/dev/null || true
+ls -l "$out/pictures" || true
+((verdict == 0)) || exit "$verdict"
 [[ $checked == pass ]] || { echo "the checks before the guest failed" >&2; exit 1; }

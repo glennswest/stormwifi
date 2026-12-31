@@ -22,5 +22,11 @@ rights of the person who uses it, and keeps nothing itself.
 - Of several Wi-Fi interfaces it shows the first.
 
 Its tests play the service and use each element (`settings/src/tests.rs`). The test guest runs the
-program of the package against the real daemon (guest check `settings-page`). It has not been
-seen in the window of Settings yet, as that app is not finished (stormsettings#1).
+program of the package against the real daemon (guest check `settings-page`), and uses the page in
+the window of the Settings app with the pointer and the keyboard (`settings-window`,
+[testing.md](testing.md)).
+
+`api-version` in `settings/manifest.toml` has to be the one of the installed Settings, which does
+not load a page for another. It is that of the commit of `stormsettings-api` in
+`settings/Cargo.toml`: change both together. The icons of the signal are the page's own
+(`settings/icons`), as no icon theme has them.

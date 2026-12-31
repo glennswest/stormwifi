@@ -31,6 +31,7 @@ cp -a %{STAGE}/. %{buildroot}/
 %dir /usr/share/stormsettings/pages/wifi
 %attr(0755,root,root) /usr/share/stormsettings/pages/wifi/wifi-page
 /usr/share/stormsettings/pages/wifi/manifest.toml
+/usr/share/stormsettings/pages/wifi/signal-*.svg
 %dir %attr(0700,root,root) /var/lib/stormwifi
 %dir /usr/share/doc/stormwifi
 /usr/share/doc/stormwifi/*

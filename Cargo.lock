@@ -516,7 +516,7 @@ dependencies = [
 [[package]]
 name = "stormsettings-api"
 version = "0.1.0"
-source = "git+https://github.com/glennswest/stormsettings.git?rev=09bee9b080746731230d453827aedfd1caa8efa8#09bee9b080746731230d453827aedfd1caa8efa8"
+source = "git+https://github.com/glennswest/stormsettings.git?rev=4b97afcae7e1b72f4e7f8cc05485e1df7d4fb506#4b97afcae7e1b72f4e7f8cc05485e1df7d4fb506"
 dependencies = [
  "serde",
  "serde_json",

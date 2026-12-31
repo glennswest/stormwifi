@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 ### 2026-12-31
+- **fix:** the Wi-Fi page is for version 0.2 of the page API. The finished Settings app does not load a page for 0.1, so the page of the packages before was missing there (#3).
+- **fix:** the Wi-Fi page brings its own icons for the signal. No icon theme had them, so Settings showed none (#3).
+- **test:** the guest check `settings-window` uses the page in the window of the Settings app, with the pointer and the keyboard, against the real daemon and access points. `airplane-mode` looks at Bluetooth too, with a simulated controller (#3).
 - **build:** the package is in `dev` of forge's channel `appstream`, uploaded with `deploy/publish-rpm.sh` after a build that passed (#27).
 - **fix:** the arithmetic of WPA3 and Enhanced Open uses `p256` 0.14 with `crypto-bigint` 0.7.12, which has the fix for RUSTSEC-2026-0387: with 0.5.5, the time that adding two secret numbers took could depend on them. No leak was measured. The other crates of the family moved along: `sha1`, `sha2`, `hmac`, `cmac`, `aes`, `aes-kw`, `pbkdf2` (#9).
 - **feat:** Enhanced Open (OWE), with group 19. A network that is there open and encrypted (transition mode) is one in the list, and is joined by its encrypted half only. A stored open network is joined by Enhanced Open where that is there (#7).
