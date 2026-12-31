@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-30
+
+The tag is at 9dca3d1.
+
 ### 2026-12-30
 - **feat:** the Wi-Fi page of the Settings app, in the package: the switches, networks in reach, connect, hidden networks, the connection's details, known networks (#3).
 - **feat:** airplane mode: `airplane on|off` switches radios of every kind, `status` has `airplane`, and it is kept over a boot (#3).
