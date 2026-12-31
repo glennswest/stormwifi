@@ -479,7 +479,10 @@ fn enhanced_open_transition(lab: &mut Lab) -> Result<()> {
         lab.points[at_number].start(&secret, &format!("channel={channel}\n{halves}"))?;
         if at_number == 0 {
             let point = &lab.points[0];
-            until("the encrypted half", 60, |status| at(status, point))?;
+            // The open network was at the same address.
+            until("the encrypted half", 60, |status| {
+                at(status, point) && status.security == Some(Security::EnhancedOpen)
+            })?;
             lab.joined("lab-cafe", Some(AKM_OWE))?;
             ensure(known()?[0].security == Security::Open, || {
                 "it is no longer stored as open".into()

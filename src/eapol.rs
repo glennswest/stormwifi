@@ -1169,6 +1169,7 @@ mod tests {
                 sae: true,
                 fast: true,
                 ft_sae: true,
+                owe: false,
             };
             let plan = ie::plan(0x10, &beacon, &card, Some("insert_password"), false).unwrap();
             // The association response: no nonces and no MIC, and the names.

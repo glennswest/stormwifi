@@ -388,6 +388,7 @@ mod tests {
             sae: true,
             fast: true,
             ft_sae: true,
+            owe: false,
         };
         let plan = ie::plan(0x10, &beacon(akm), &card, Some("insert_password"), false).unwrap();
         assert_eq!(plan.akm, Some(akm));
