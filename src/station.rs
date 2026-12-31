@@ -1323,6 +1323,7 @@ impl Station {
     }
 
     fn authenticated(&mut self, event: &Event, system: &mut System, now: Instant) {
+        let steps = self.steps(system);
         let Some(link) = &mut self.link else { return };
         if event.timed_out {
             let failure = if link.phase == Phase::Confirm {
@@ -1376,7 +1377,7 @@ impl Station {
         };
         match result {
             Ok(Some(message)) => self.send_sae(message, system, now),
-            Ok(None) if self.steps(system) => self.associate(system, now),
+            Ok(None) if steps => self.associate(system, now),
             Ok(None) => self.hand_back(system, now),
             Err(SaeError::Confirm | SaeError::Refused(STATUS_CHALLENGE_FAILURE)) => {
                 self.fail(
