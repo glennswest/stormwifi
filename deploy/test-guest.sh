@@ -60,7 +60,7 @@ for line in "${packages[@]}"; do
   (cd "$work/rpm" && cpio -idmu --quiet < <(rpm2cpio ../one.rpm))
 done
 modules=$work/rpm/lib/modules/$LINUX.x86_64
-for name in rfkill libarc4 cfg80211 mac80211 mac80211_hwsim; do
+for name in rfkill libarc4 cfg80211 mac80211 mac80211_hwsim llc stp bridge veth; do
   xz -dc "$(find "$modules" -name "$name.ko.xz" | head -1)" >"$work/tree/modules/$name.ko"
 done
 git clone --quiet --filter=blob:none --no-checkout https://github.com/glennswest/stormshell-admin.git "$work/admin"

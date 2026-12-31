@@ -6,6 +6,7 @@ mod access_point;
 mod air;
 mod checks;
 mod serve;
+mod wire;
 
 use std::ffi::CString;
 use std::fs::{self, File};
@@ -114,7 +115,9 @@ fn prepare() -> Result<u32> {
     fs::create_dir_all("/etc").at("/etc")?;
     mount(&state_partition()?, "/var/lib", "ext4")?;
     people()?;
-    for module in ["rfkill", "libarc4", "cfg80211", "mac80211"] {
+    for module in [
+        "rfkill", "libarc4", "cfg80211", "mac80211", "llc", "stp", "bridge", "veth",
+    ] {
         load(module, "")?;
     }
     let count = fs::read_to_string("/var/lib/boots")
@@ -146,6 +149,13 @@ fn main() {
         Some("serve") => {
             if let Err(error) = serve::run(&arguments[2], &arguments[3]) {
                 println!("serve: {error}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Some("bridge") => {
+            if let Err(error) = wire::bridge(&arguments[2]) {
+                println!("bridge: {error}");
                 std::process::exit(1);
             }
             return;

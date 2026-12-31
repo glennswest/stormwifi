@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### 2026-12-31
+- **feat:** fast transition between access points (802.11r) with FT-PSK and FT-SAE, over the air: the new keys come from the first join, without SAE and without a 4-way handshake. If it does not work, the access point is joined in full. A network that has only these kinds is joined now (#6).
+- **test:** the guest checks `fast-transition` and `fast-transition-refused`. Its access points have bridges, and a wire on which they ask each other for keys (#6).
+
 ## [0.2.0] - 2026-12-31
 
 ### 2026-12-30

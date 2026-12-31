@@ -3,7 +3,7 @@
 use crate::access_point::AccessPoint;
 use crate::air::{Air, Fate};
 use crate::serve::{BROADCAST_PORT, ECHO_PORT, GATEWAY, STATION};
-use crate::{Context, Result};
+use crate::{wire, Context, Result};
 use serde_json::json;
 use std::fs;
 use std::io::{Read, Write};
@@ -26,6 +26,13 @@ const WPA2: &str = "wpa=2\nwpa_key_mgmt=WPA-PSK\nrsn_pairwise=CCMP\nwpa_passphra
 const WPA3: &str =
     "wpa=2\nwpa_key_mgmt=SAE\nrsn_pairwise=CCMP\nsae_password=insert_password\nieee80211w=2";
 const AKM_PSK: &str = "00-0f-ac-2";
+/// The same for a fast transition. `domain` gives the lines that go with them.
+const FT_PSK: &str =
+    "wpa=2\nwpa_key_mgmt=FT-PSK\nrsn_pairwise=CCMP\nwpa_passphrase=insert_password\nieee80211w=1";
+const FT_SAE: &str =
+    "wpa=2\nwpa_key_mgmt=FT-SAE\nrsn_pairwise=CCMP\nsae_password=insert_password\nieee80211w=2";
+const AKM_FT_PSK: &str = "00-0f-ac-4";
+const AKM_FT_SAE: &str = "00-0f-ac-9";
 const AKM_PSK_SHA256: &str = "00-0f-ac-6";
 const AKM_SAE: &str = "00-0f-ac-8";
 
@@ -217,7 +224,12 @@ impl Lab {
         let points = interfaces[1..]
             .iter()
             .map(|interface| AccessPoint::new(&mut wifi, interface))
-            .collect::<Result<_>>()?;
+            .collect::<Result<Vec<AccessPoint>>>()?;
+        let names: Vec<&str> = points
+            .iter()
+            .map(|point| point.interface.as_str())
+            .collect();
+        wire::relay(&names)?;
         Ok(Self {
             station: interfaces[0].index,
             phy: interfaces[0].wiphy,
@@ -517,7 +529,12 @@ fn hidden(lab: &mut Lab) -> Result<()> {
 /// The fourth message of the first handshake does not arrive, and the access point asks for
 /// it again. It cannot read an encrypted one, and gets one that it can.
 fn lost_fourth(lab: &mut Lab) -> Result<()> {
-    for (ssid, lines, akm) in [("lab-wpa2", WPA2, AKM_PSK), ("lab-wpa3", WPA3, AKM_SAE)] {
+    let fast = format!("{FT_PSK}\n{}", domain(&lab.points[0], &[]));
+    for (ssid, lines, akm) in [
+        ("lab-wpa2", WPA2, AKM_PSK),
+        ("lab-wpa3", WPA3, AKM_SAE),
+        ("lab-fast", fast.as_str(), AKM_FT_PSK),
+    ] {
         lab.points[0].start(ssid, lines)?;
         let air = Air::new(lab.station, &lab.radios, Fate::FirstLost)?;
         let result = join(ssid, PASSWORD);
@@ -668,6 +685,110 @@ fn roam(lab: &mut Lab) -> Result<()> {
             at(status, first)
         })?;
         traffic(first)?;
+        forget_all()?;
+    }
+    Ok(())
+}
+
+/// The lines of an access point of a mobility domain that knows these others.
+fn domain(own: &AccessPoint, others: &[&AccessPoint]) -> String {
+    // The key between access points, only of this guest.
+    let key = "5a".repeat(32); // notsecret
+    let mut lines = format!(
+        "mobility_domain=a1b2\nft_over_ds=0\nnas_identifier={}.lab",
+        own.interface
+    );
+    for other in others {
+        let (mac, name) = (&other.bssid, &other.interface);
+        lines += &format!("\nr0kh={mac} {name}.lab {key}\nr1kh={mac} {mac} {key}");
+    }
+    lines
+}
+
+/// How often the access point did a whole 4-way handshake, which a fast transition is
+/// there to avoid.
+fn handshakes(point: &AccessPoint) -> usize {
+    point
+        .log()
+        .matches("pairwise key handshake completed")
+        .count()
+}
+
+fn fast_transition(lab: &mut Lab) -> Result<()> {
+    let hashed = format!("{FT_SAE}\nsae_pwe=2");
+    for (lines, akm) in [
+        (FT_PSK, AKM_FT_PSK),
+        (FT_SAE, AKM_FT_SAE),
+        (hashed.as_str(), AKM_FT_SAE),
+    ] {
+        let [first, second] =
+            [(0, 1), (1, 0)].map(|(own, other)| domain(&lab.points[own], &[&lab.points[other]]));
+        let rekey = "wpa_group_rekey=3";
+        lab.points[0].start("lab-fast", &format!("{lines}\n{first}\n{rekey}"))?;
+        join("lab-fast", PASSWORD)?;
+        lab.points[0].expect_station(akm)?;
+        traffic(&lab.points[0])?;
+        lab.points[1].start(
+            "lab-fast",
+            &format!("{lines}\n{second}\n{rekey}\nchannel=6"),
+        )?;
+        lab.points[0].strength(-80)?;
+        // There, and back again with the key of the same first access point.
+        for (at_number, expected) in [(1, 0), (0, 1)] {
+            let point = &lab.points[at_number];
+            let status = until("the stronger access point", 60, |status| at(status, point))?;
+            ensure(status.address == Some(format!("{STATION}/24")), || {
+                format!("{status:?}")
+            })?;
+            point.expect_station(akm)?;
+            traffic(point)?;
+            let groups =
+                |point: &AccessPoint| point.log().matches("group key handshake completed").count();
+            let before = groups(point);
+            let end = Instant::now() + Duration::from_secs(8);
+            while Instant::now() < end {
+                traffic(point)?;
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            ensure(groups(point) > before, || {
+                "no new group key after the transition".into()
+            })?;
+            ensure(handshakes(point) == expected, || {
+                format!("{} whole handshakes, not {expected}", handshakes(point))
+            })?;
+            ensure(at(&self::status()?, point), || "it did not stay".into())?;
+            if at_number == 1 {
+                lab.points[0].strength(-40)?;
+                lab.points[1].strength(-80)?;
+            }
+        }
+        lab.points[1].strength(-40)?;
+        lab.points[1].stop();
+        forget_all()?;
+    }
+    Ok(())
+}
+
+/// The second access point does not know the first, so it cannot get the key.
+fn fast_transition_refused(lab: &mut Lab) -> Result<()> {
+    for (lines, akm) in [(FT_PSK, AKM_FT_PSK), (FT_SAE, AKM_FT_SAE)] {
+        let [first, second] = [0, 1].map(|own| domain(&lab.points[own], &[]));
+        lab.points[0].start("lab-fast", &format!("{lines}\n{first}"))?;
+        join("lab-fast", PASSWORD)?;
+        lab.points[1].start("lab-fast", &format!("{lines}\n{second}\nchannel=6"))?;
+        lab.points[0].strength(-80)?;
+        let point = &lab.points[1];
+        let status = until("the stronger access point", 60, |status| at(status, point))?;
+        ensure(status.address == Some(format!("{STATION}/24")), || {
+            format!("{status:?}")
+        })?;
+        point.expect_station(akm)?;
+        ensure(handshakes(point) == 1, || {
+            format!("{} whole handshakes", handshakes(point))
+        })?;
+        traffic(point)?;
+        lab.points[0].strength(-40)?;
+        lab.points[1].stop();
         forget_all()?;
     }
     Ok(())
@@ -911,6 +1032,10 @@ fn driver_joins(lab: &mut Lab) -> Result<()> {
     lab.points[0].stop();
     expect_failure(join("lab-wpa2", PASSWORD), "not in reach")?;
     lab.join_one("lab-open", "", None)?;
+    forget_all()?;
+    // A network with nothing else than the kind for a fast transition.
+    let fast = format!("{FT_PSK}\n{}", domain(&lab.points[0], &[]));
+    lab.join_one("lab-fast", &fast, Some(AKM_FT_PSK))?;
     forget_all()?;
     // The driver cannot join WPA3 for us, so the stronger access point is passed over.
     lab.points[0].start("lab-both", WPA3)?;
@@ -1205,7 +1330,7 @@ pub fn first_boot() -> Result<bool> {
 
 pub fn second_boot() -> Result<bool> {
     let mut lab = Lab::new()?;
-    let checks: [(&str, Check); 28] = [
+    let checks: [(&str, Check); 30] = [
         ("network-file-after-restart", network_file_again),
         ("scan", scan),
         ("open", open),
@@ -1226,6 +1351,8 @@ pub fn second_boot() -> Result<bool> {
         ("rekey", rekey),
         ("lease-renewal", lease),
         ("roam", roam),
+        ("fast-transition", fast_transition),
+        ("fast-transition-refused", fast_transition_refused),
         ("deauthenticated", thrown_out),
         ("radio-and-disconnect", switches),
         ("airplane-mode", airplane),

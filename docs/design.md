@@ -14,6 +14,7 @@ switches, signals and clients, and for the next deadline of an interface.
 | `ie` | the elements of beacons: what a network wants, and what is asked of it |
 | `sae` | WPA3's authentication |
 | `eapol` | the 4-way and the group key handshake |
+| `ft` | fast transition between access points: its keys and messages |
 | `crypto` | the key derivations, on the RustCrypto crates |
 | `nl80211`, `netlink`, `rtnl` | the kernel's interfaces for Wi-Fi, addresses and links |
 | `packet`, `rfkill`, `sys` | key frames, the radio switches, system calls |
@@ -21,7 +22,7 @@ switches, signals and clients, and for the next deadline of an interface.
 | `store` | the stored networks, a file for each ([networks.md](networks.md)) |
 | `api`, `client` | the socket's messages, and a client for them |
 
-`eapol`, `sae`, `ie` and `select` do no input or output: they get bytes and say what to do.
+`eapol`, `ft`, `sae`, `ie` and `select` do no input or output: they get bytes and say what to do.
 
 ## Joining
 
@@ -82,6 +83,29 @@ It asks nl80211 for its radios, and not `/sys`, where StormKernel shows none. It
 the family is there, so that looking does not load the kernel's Wi-Fi modules.
 It hears of devices from the kernel (`NETLINK_KOBJECT_UEVENT`) and looks by itself every 5 seconds.
 
+## Changing to another access point
+
+Below `--roam-below` the daemon looks for an access point of the same network that is 8 dB
+stronger, and changes to it. That is a whole join, with the 4-way handshake.
+
+If both are in one mobility domain (802.11r), it is a fast transition over the air instead:
+
+1. The first join in the domain is one with the AKM FT-PSK or FT-SAE, which is taken before
+   its plain form. The access point's answer says who holds the key of the domain (PMK-R0),
+   and the daemon keeps that key in memory for as long as the access point says.
+2. To change, the daemon authenticates with the new access point by that key (`AUTHTYPE_FT`)
+   and associates. The new keys come with the answer, so there is no SAE and no handshake.
+3. If the new access point refuses, does not answer, or its answer is not right, the same
+   access point is joined in full.
+
+The answer has a MIC, and what the beacon said must be what is in it. After a connection was
+lost, the next join is a whole one. With a driver that joins by itself, or `--driver-joins`,
+every join is a whole one, and the FT kinds are taken only where a network has no other. A
+driver that does SAE itself is not asked for FT-SAE. Fast transition through the wire
+(over-the-DS) is not used.
+
+## After a connection
+
 If a connection ends, it scans and joins again. The address stays for 30 seconds, for a
 connection to the same network.
 
@@ -93,7 +117,6 @@ tests, as the access point.
 
 ## What is absent
 
-Filed as `gap` issues: WPA3 on drivers that do the authentication themselves, fast
-transition (802.11r), and Enhanced Open. Enterprise networks are to be an issue of their own.
+Filed as a `gap` issue: Enhanced Open. Enterprise networks are to be an issue of their own.
 Also open: the WPA3 Transition Disable KDE is ignored (#10), and SAE's `crypto-bigint`
 (via `p256` 0.13) has RUSTSEC-2026-0387 (#9).

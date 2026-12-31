@@ -1,6 +1,7 @@
 //! What is behind an access point: an address, a DHCP server, an echo, and a broadcast
 //! each second. It runs in the access point's network namespace.
 
+use crate::wire::BRIDGE;
 use crate::{Context, Result};
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
@@ -111,18 +112,19 @@ fn echo(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// `name`: the radio of the access point, by which the echo and the broadcast go.
 /// `log`: the file that gets a line for each DHCP request.
-pub fn run(interface: &str, log: &str) -> Result<()> {
-    set_address(interface)?;
-    echo(interface)?;
-    let voice = bound(interface, 0)?;
-    let text = interface.to_string();
+pub fn run(name: &str, log: &str) -> Result<()> {
+    set_address(BRIDGE)?;
+    echo(name)?;
+    let voice = bound(BRIDGE, 0)?;
+    let text = name.to_string();
     std::thread::spawn(move || loop {
         // There is nobody to hear it while the access point is off.
         let _ = voice.send_to(text.as_bytes(), (Ipv4Addr::BROADCAST, BROADCAST_PORT));
         std::thread::sleep(Duration::from_secs(1));
     });
-    let socket = bound(interface, 67)?;
+    let socket = bound(BRIDGE, 67)?;
     let mut buffer = [0; 1500];
     loop {
         let Ok((count, _)) = socket.recv_from(&mut buffer) else {

@@ -8,8 +8,9 @@ handshakes against the other side written in the tests.
 unit tests again on stormrt, and then makes the test guest, a UEFI disk with
 
 - a Linux kernel of Fedora and its `mac80211_hwsim`, four simulated radios,
-- `hostapd` on three of them, each in a network namespace of its own with a DHCP server and
-  an echo server behind it (`test/guest`),
+- `hostapd` on three of them, each in a network namespace of its own with a bridge, a DHCP
+  server and an echo server behind it (`test/guest`). On a wire between the bridges they ask
+  each other for the keys of a fast transition, and nothing else passes there,
 - `stormwifid`, `stormwifi` and the unit out of the package, on the fourth,
 - rustysd, Lite's service manager,
 - StormCOS Lite's `dhcp`.
@@ -63,5 +64,11 @@ only its acknowledgement, for WPA2 and for WPA3. The connection must go on in th
 association. Last, the guest loses the message but reports it as acknowledged. The daemon
 then takes the new key too early, and the access point must end the connection: so the check
 is known to see the loss.
+
+`fast-transition` moves the daemon from one access point to the other and back, with FT-PSK
+and with FT-SAE in both ways to the password element. hostapd writes a line for each whole
+4-way handshake, and there must be none for a transition. Traffic and a new group key must
+come through after each. In `fast-transition-refused` the access points do not know each
+other, so the second one cannot get the key, and the daemon must join it in full.
 
 The radios are simulated: neither says anything about a real card, its driver or its firmware.

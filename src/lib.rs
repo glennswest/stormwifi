@@ -9,6 +9,7 @@ pub mod client;
 pub mod crypto;
 pub mod daemon;
 pub mod eapol;
+pub mod ft;
 pub mod ie;
 pub mod lease;
 pub mod netlink;

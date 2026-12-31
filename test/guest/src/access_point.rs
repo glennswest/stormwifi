@@ -1,5 +1,6 @@
 //! A simulated radio in a network namespace of its own, with hostapd on it.
 
+use crate::wire::{self, BRIDGE};
 use crate::{Context, Result};
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -74,6 +75,13 @@ impl AccessPoint {
             .u32(ATTRIBUTE_PID, holder);
         wifi.ask(SET_WIPHY_NETNS, 0, &request).at("move a radio")?;
         let name = interface.name.clone();
+        wire::lay(&name, holder)?;
+        let mut bridge = Command::new("/proc/self/exe");
+        bridge.args(["bridge", &name]);
+        let made = inside(&mut bridge, holder)?.status().at("a bridge")?;
+        if !made.success() {
+            return Err(format!("no bridge for {name}"));
+        }
         let mut server = Command::new("/proc/self/exe");
         server.args(["serve", &name, &format!("/run/dhcp-{name}")]);
         inside(&mut server, holder)?.spawn().at("the servers")?;
@@ -110,7 +118,7 @@ impl AccessPoint {
         } else {
             "channel=1\n"
         };
-        let text = format!("interface={name}\ndriver=nl80211\nctrl_interface=/run/hostapd\nssid={ssid}\nhw_mode=g\nieee80211n=1\nwmm_enabled=1\n{channel}{lines}\n");
+        let text = format!("interface={name}\nbridge={BRIDGE}\ndriver=nl80211\nctrl_interface=/run/hostapd\nssid={ssid}\nhw_mode=g\nieee80211n=1\nwmm_enabled=1\n{channel}{lines}\n");
         fs::write(&path, text).at(&path)?;
         let mut log = File::create(format!("/run/{name}.log")).at("a log")?;
         let (mut near, far) = terminal()?;

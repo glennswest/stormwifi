@@ -2,10 +2,12 @@
 
 use crate::api::{self, Connect, ErrorCode, Failure, Name, State, Status};
 use crate::eapol::{Action, KeyError, Supplicant};
+use crate::ft::{self, DomainKey, Transition, STATUS_HOLDER_UNREACHABLE};
 use crate::ie::{self, Plan, PlanError, Security};
 use crate::lease::{Client, Leasing, Outcome};
 use crate::nl80211::{
-    channel, command, Bss, Card, Event, Interface, Join, SaeBy, Wifi, ALGORITHM_SAE, EXTERNAL_START,
+    channel, command, Bss, Card, Event, Interface, Join, SaeBy, Wifi, ALGORITHM_FT, ALGORITHM_SAE,
+    EXTERNAL_START,
 };
 use crate::packet::PacketSocket;
 use crate::rtnl::{self, Route};
@@ -124,7 +126,7 @@ fn agree(
                 ),
             }
         })?;
-    let with_psk = plan.akm.is_some() && plan.akm != Some(ie::AKM_SAE);
+    let with_psk = plan.akm.is_some() && !ie::is_sae(plan.akm);
     let usable =
         |password: &str| (8..=63).contains(&password.len()) || crypto::is_raw_psk(password);
     if with_psk && !password.is_some_and(usable) {
@@ -155,6 +157,12 @@ struct Link {
     authorized: bool,
     /// The last message of SAE that we sent as a frame, and when it goes out again.
     sent: Option<(Vec<u8>, Instant)>,
+    /// The PSK or the key of SAE, until the access point says who holds the domain's key.
+    master: Option<Zeroizing<Vec<u8>>>,
+    /// The key of the mobility domain, and until when it is good.
+    domain: Option<(DomainKey, Option<Instant>)>,
+    /// The fast transition that is going on.
+    transition: Option<Transition>,
 }
 
 /// New keys that wait until our fourth message has arrived.
@@ -210,10 +218,13 @@ fn status_text(status: u16) -> String {
         13 => "authentication algorithm not taken",
         15 => "challenge failure",
         17 => "too many stations",
+        STATUS_HOLDER_UNREACHABLE => "it cannot get our key from the first access point",
         30 => "try again later",
         31 => "management frame policy",
         40 | 41 | 42 | 43 | 45 | 46 => "elements or ciphers not taken",
         53 => "invalid PMKID",
+        54 => "another mobility domain",
+        55 => "a fast transition element that it does not take",
         77 => "group not taken",
         _ => return format!("status {status}"),
     };
@@ -335,6 +346,9 @@ impl Station {
     fn abilities(&self, system: &System) -> ie::Abilities {
         ie::Abilities {
             sae: self.sae_by(system).is_some(),
+            fast: self.steps(system),
+            // A driver that has the password makes its keys in its own way.
+            ft_sae: self.sae_by(system) != Some(SaeBy::Driver),
             ..self.card.abilities.clone()
         }
     }
@@ -796,14 +810,31 @@ impl Station {
         }
         self.next_scan = None;
         self.changes.status = true;
+        // From an access point of the same mobility domain we have its key.
+        let domain = self
+            .link
+            .as_ref()
+            .filter(|_| previous.is_some())
+            .and_then(|old| old.domain.clone())
+            .filter(|(key, until)| {
+                key.serves(&plan, &ssid) && until.is_none_or(|until| until > now)
+            });
+        let transition = domain.as_ref().filter(|_| steps).and_then(|(key, _)| {
+            Transition::new(key, &plan, bss.bssid, self.interface.mac, &bss.elements)
+        });
         self.log(&format!(
-            "joining {} at {} ({}, {} dBm, {} MHz{})",
+            "joining {} at {} ({}, {} dBm, {} MHz{}{})",
             String::from_utf8_lossy(&ssid),
             mac_text(&bss.bssid),
             kind(&bss),
             bss.signal,
             bss.frequency,
-            if plan.hashed { ", hash to element" } else { "" }
+            if plan.hashed { ", hash to element" } else { "" },
+            if transition.is_some() {
+                ", fast transition"
+            } else {
+                ""
+            }
         ));
         let mut link = Link {
             profile,
@@ -823,10 +854,18 @@ impl Station {
             driver_keys: false,
             authorized: false,
             sent: None,
+            master: None,
+            domain,
+            transition,
             deadline: Some(now + if steps { STEP_TIME } else { STEP_TIME * 2 }),
         };
         if let Err(error) = self.first_step(&mut link, steps, system) {
+            let fast = link.transition.is_some();
             self.link = Some(link);
+            if fast {
+                let words = format!("the kernel did not begin: {error}");
+                return self.join_in_full(&words, system, now);
+            }
             return self.fail(
                 ErrorCode::System,
                 format!("the kernel did not begin: {error}"),
@@ -838,6 +877,17 @@ impl Station {
     }
 
     fn first_step(&self, link: &mut Link, steps: bool, system: &mut System) -> io::Result<()> {
+        if let Some(transition) = &link.transition {
+            let request = transition.request().ok_or(io::ErrorKind::InvalidInput)?;
+            let join = Join {
+                interface: self.interface.index,
+                bss: &link.bss,
+                plan: &link.plan,
+                elements: &link.plan.elements,
+                previous: link.previous,
+            };
+            return system.wifi.authenticate_fast(&join, &request);
+        }
         let password = link
             .profile
             .known
@@ -847,7 +897,7 @@ impl Station {
             .unwrap_or_default();
         let (own, peer) = (self.interface.mac, link.bss.bssid);
         let mut message = None;
-        let wpa3 = link.plan.akm == Some(ie::AKM_SAE);
+        let wpa3 = ie::is_sae(link.plan.akm);
         let sae_by = self.sae_by(system).filter(|_| wpa3);
         if sae_by == Some(SaeBy::Steps) {
             let sae = Sae::new(link.plan.hashed, &password, &link.bss.ssid, &own, &peer)
@@ -859,12 +909,17 @@ impl Station {
             link.driver_keys = sae_by == Some(SaeBy::Driver);
         } else if link.plan.akm.is_some() {
             let psk = crypto::psk(&password, &link.bss.ssid);
-            link.supplicant = Supplicant::new(&link.plan, psk, peer, own, &link.bss.elements);
+            if link.plan.mobility.is_some() {
+                link.master = Some(psk);
+            } else {
+                link.supplicant = Supplicant::new(&link.plan, psk, peer, own, &link.bss.elements);
+            }
         }
         let join = Join {
             interface: self.interface.index,
             bss: &link.bss,
             plan: &link.plan,
+            elements: &link.plan.elements,
             previous: link.previous,
         };
         if steps {
@@ -872,6 +927,15 @@ impl Station {
         } else {
             system.wifi.connect(&join, sae_by, &password)
         }
+    }
+
+    /// The fast transition did not work: join the same access point in full.
+    fn join_in_full(&mut self, why: &str, system: &mut System, now: Instant) {
+        let Some(link) = self.link.take() else { return };
+        self.log(&format!("no fast transition: {why}"));
+        self.tell_kernel(&link, system);
+        // Without the old link there is no key to try it with again.
+        self.start(link.profile, link.bss, link.previous, system, now);
     }
 
     /// Joining failed, or the connection is over.
@@ -1015,7 +1079,9 @@ impl Station {
                 self.authenticated(event, system, now)
             }
             (command::ASSOCIATE, Phase::Associate) if steps && ours => {
-                if event.timed_out {
+                if event.timed_out && link.transition.is_some() {
+                    self.join_in_full("the access point does not answer", system, now);
+                } else if event.timed_out {
                     self.fail(
                         ErrorCode::Timeout,
                         "the access point does not answer".into(),
@@ -1024,7 +1090,8 @@ impl Station {
                     );
                 } else {
                     // After the capabilities.
-                    self.associated(event.field(2).unwrap_or(1), system, now);
+                    let status = event.field(2).unwrap_or(1);
+                    self.associated(status, event.elements(), system, now);
                 }
             }
             (command::EXTERNAL_AUTH, Phase::Join | Phase::Authenticate | Phase::Confirm)
@@ -1060,7 +1127,8 @@ impl Station {
                         now,
                     );
                 } else {
-                    self.associated(event.status.unwrap_or(1), system, now);
+                    let status = event.status.unwrap_or(1);
+                    self.associated(status, event.elements(), system, now);
                 }
             }
             // Before the association such a frame is about the last connection.
@@ -1115,7 +1183,7 @@ impl Station {
             let words = "the card gave up the authentication";
             return self.fail(ErrorCode::Timeout, words.into(), system, now);
         }
-        if event.bssid != Some(link.bss.bssid) || link.plan.akm != Some(ie::AKM_SAE) {
+        if event.bssid != Some(link.bss.bssid) || !ie::is_sae(link.plan.akm) {
             let words = "the card wants to authenticate with another access point";
             return self.fail(ErrorCode::Card, words.into(), system, now);
         }
@@ -1147,6 +1215,7 @@ impl Station {
                 interface: self.interface.index,
                 bss: &link.bss,
                 plan: &link.plan,
+                elements: &link.plan.elements,
                 previous: link.previous,
             };
             system.wifi.authenticate(&join, Some(&message))
@@ -1209,7 +1278,7 @@ impl Station {
 
     fn lost(&mut self, reason: Option<u16>, by_us: bool, system: &mut System, now: Instant) {
         let Some(link) = &self.link else { return };
-        let with_psk = link.plan.akm != Some(ie::AKM_SAE);
+        let with_psk = !ie::is_sae(link.plan.akm);
         if link.phase == Phase::Handshake
             && with_psk
             && link
@@ -1325,6 +1394,9 @@ impl Station {
     fn authenticated(&mut self, event: &Event, system: &mut System, now: Instant) {
         let steps = self.steps(system);
         let Some(link) = &mut self.link else { return };
+        if event.timed_out && link.transition.is_some() {
+            return self.join_in_full("the access point does not answer", system, now);
+        }
         if event.timed_out {
             let failure = if link.phase == Phase::Confirm {
                 // Some access points say nothing to a wrong confirm message.
@@ -1340,7 +1412,20 @@ impl Station {
         let (Some(sequence), Some(status)) = (event.field(2), event.field(4)) else {
             return;
         };
-        let body = event.frame.get(30..).unwrap_or_default();
+        if let Some(transition) = &mut link.transition {
+            if (event.field(0), sequence) != (Some(ALGORITHM_FT), 2) {
+                return;
+            }
+            if status != 0 {
+                let words = format!("the access point refused it: {}", status_text(status));
+                return self.join_in_full(&words, system, now);
+            }
+            return match transition.authenticated(event.elements()) {
+                Ok(()) => self.associate(system, now),
+                Err(why) => self.join_in_full(why, system, now),
+            };
+        }
+        let body = event.elements();
         let Some(sae) = &mut link.sae else {
             if status != 0 {
                 let words = format!(
@@ -1363,13 +1448,17 @@ impl Station {
                 sae.confirm()
             }),
             (2, Phase::Confirm) => sae.receive_confirm(status, body).map(|pmk| {
-                link.supplicant = Supplicant::new(
-                    &link.plan,
-                    pmk,
-                    link.bss.bssid,
-                    self.interface.mac,
-                    &link.bss.elements,
-                );
+                if link.plan.mobility.is_some() {
+                    link.master = Some(pmk);
+                } else {
+                    link.supplicant = Supplicant::new(
+                        &link.plan,
+                        pmk,
+                        link.bss.bssid,
+                        self.interface.mac,
+                        &link.bss.elements,
+                    );
+                }
                 None
             }),
             // Sent twice.
@@ -1419,10 +1508,12 @@ impl Station {
         link.phase = Phase::Associate;
         link.deadline = Some(now + STEP_TIME);
         self.changes.status = true;
+        let agreed = link.transition.as_ref().and_then(Transition::reassociation);
         let join = Join {
             interface: self.interface.index,
             bss: &link.bss,
             plan: &link.plan,
+            elements: agreed.unwrap_or(&link.plan.elements),
             previous: link.previous,
         };
         if let Err(error) = system.wifi.associate(&join) {
@@ -1435,8 +1526,25 @@ impl Station {
         }
     }
 
-    fn associated(&mut self, status: u16, system: &mut System, now: Instant) {
+    /// `answer`: the elements of the access point's response.
+    fn associated(&mut self, status: u16, answer: &[u8], system: &mut System, now: Instant) {
         let Some(link) = &mut self.link else { return };
+        if let Some(transition) = link.transition.take() {
+            if status != 0 {
+                let words = format!("the access point refused it: {}", status_text(status));
+                return self.join_in_full(&words, system, now);
+            }
+            return match transition.associated(answer) {
+                Ok((supplicant, actions)) => {
+                    link.supplicant = Some(supplicant);
+                    link.phase = Phase::Handshake;
+                    link.deadline = Some(now + HANDSHAKE_TIME);
+                    self.changes.status = true;
+                    self.act(actions, system, now);
+                }
+                Err(why) => self.join_in_full(why, system, now),
+            };
+        }
         if status == STATUS_CHALLENGE_FAILURE && link.driver_keys {
             let words = "the password is wrong";
             return self.fail(ErrorCode::WrongPassword, words.into(), system, now);
@@ -1454,6 +1562,24 @@ impl Station {
         self.changes.status = true;
         if link.plan.akm.is_none() || (link.driver_keys && link.authorized) {
             return self.joined(system, now);
+        }
+        if let Some(master) = link.master.take() {
+            let entered = ft::enter(
+                &master,
+                &link.plan,
+                &link.bss.ssid,
+                link.bss.bssid,
+                self.interface.mac,
+                &link.bss.elements,
+                answer,
+            );
+            let Some((key, supplicant)) = entered else {
+                let words =
+                    "the access point's answer for its mobility domain is outside of the standard";
+                return self.fail(ErrorCode::Rejected, words.into(), system, now);
+            };
+            link.domain = Some((key, None));
+            link.supplicant = Some(supplicant);
         }
         link.phase = Phase::Handshake;
         link.deadline = Some(now + HANDSHAKE_TIME);
@@ -1596,6 +1722,10 @@ impl Station {
         link.phase = Phase::Up;
         link.deadline = None;
         link.early.clear();
+        let lifetime = link.supplicant.as_ref().and_then(Supplicant::lifetime);
+        if let (Some((_, until)), Some(seconds)) = (&mut link.domain, lifetime) {
+            *until = now.checked_add(Duration::from_secs(seconds.into()));
+        }
         let known = &mut link.profile.known;
         let air = kind(&link.bss);
         // Once WPA3 alone, it stays so.
@@ -1776,7 +1906,7 @@ impl Station {
 
     fn too_late(&mut self, system: &mut System, now: Instant) {
         let Some(link) = &self.link else { return };
-        let doubted = link.plan.akm != Some(ie::AKM_SAE)
+        let doubted = !ie::is_sae(link.plan.akm)
             && link
                 .supplicant
                 .as_ref()
@@ -1822,7 +1952,7 @@ mod tests {
         const PROTECTED: u16 = 0xc0;
         let card = ie::Abilities {
             ciphers: vec![CIPHER_CCMP_128, CIPHER_BIP_CMAC_128],
-            sae: false,
+            ..ie::Abilities::default()
         };
         let mut wanted = known("home", Security::Wpa2, 0, 0);
         wanted.password = Some("insert_password".into()); // notsecret
@@ -1895,6 +2025,7 @@ mod tests {
                 abilities: ie::Abilities {
                     ciphers: vec![CIPHER_CCMP_128, CIPHER_BIP_CMAC_128],
                     sae: !offload,
+                    ..ie::Abilities::default()
                 },
                 sae_offload: offload,
                 ..Card::default()

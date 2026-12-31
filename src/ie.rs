@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 pub const SSID: u8 = 0;
 pub const DS_PARAMETER: u8 = 3;
 pub const RSN: u8 = 48;
+pub const MOBILITY_DOMAIN: u8 = 54;
+pub const FAST_TRANSITION: u8 = 55;
+pub const TIMEOUT_INTERVAL: u8 = 56;
 pub const VENDOR: u8 = 221;
 pub const RSNX: u8 = 244;
 
@@ -21,9 +24,16 @@ pub const CIPHER_BIP_GMAC_256: u32 = OUI | 12;
 pub const CIPHER_BIP_CMAC_256: u32 = OUI | 13;
 pub const AKM_8021X: u32 = OUI | 1;
 pub const AKM_PSK: u32 = OUI | 2;
+pub const AKM_FT_PSK: u32 = OUI | 4;
 pub const AKM_PSK_SHA256: u32 = OUI | 6;
 pub const AKM_SAE: u32 = OUI | 8;
+pub const AKM_FT_SAE: u32 = OUI | 9;
 pub const AKM_OWE: u32 = OUI | 18;
+
+/// Whether the password goes through SAE.
+pub fn is_sae(akm: Option<u32>) -> bool {
+    matches!(akm, Some(AKM_SAE | AKM_FT_SAE))
+}
 
 /// RSN capabilities.
 pub const MFP_REQUIRED: u16 = 1 << 6;
@@ -66,6 +76,8 @@ pub struct Rsn {
     pub pairwise: Vec<u32>,
     pub akms: Vec<u32>,
     pub capabilities: u16,
+    /// The names of keys that both sides have already.
+    pub pmkids: Vec<[u8; 16]>,
     pub group_management: u32,
 }
 
@@ -104,8 +116,13 @@ impl Rsn {
         let pairwise = suites(CIPHER_CCMP_128)?;
         let akms = suites(AKM_8021X)?;
         let capabilities = take(2)?.map_or(0, number);
+        let mut pmkids = Vec::new();
         if let Some(count) = take(2)?.map(number) {
-            take(usize::from(count) * 16)?;
+            let list = take(usize::from(count) * 16)?.unwrap_or_default();
+            pmkids.extend(
+                list.chunks_exact(16)
+                    .map(|name| <[u8; 16]>::try_from(name).expect("16 bytes")),
+            );
         }
         let group_management = take(4)?.map_or(CIPHER_BIP_CMAC_128, suite);
         Some(Self {
@@ -113,9 +130,37 @@ impl Rsn {
             pairwise,
             akms,
             capabilities,
+            pmkids,
             group_management,
         })
     }
+}
+
+/// The RSN element (with its header) with this one name of a key, and all else as it is.
+pub fn with_pmkid(element: &[u8], name: &[u8; 16]) -> Option<Vec<u8>> {
+    let body = element.get(2..)?;
+    Rsn::parse(body)?;
+    let count = |at: usize| {
+        Some(usize::from(u16::from_le_bytes([
+            *body.get(at)?,
+            *body.get(at + 1)?,
+        ])))
+    };
+    // After the version and the group cipher come two lists, and the capabilities.
+    let pairwise = 6;
+    let akms = pairwise + 2 + 4 * count(pairwise)?;
+    let capabilities = akms + 2 + 4 * count(akms)?;
+    let names = capabilities + 2;
+    let mut out = element[..2].to_vec();
+    out.extend_from_slice(&body[..capabilities]);
+    out.extend_from_slice(body.get(capabilities..names).unwrap_or(&[0; 2]));
+    out.extend_from_slice(&[1, 0]);
+    out.extend_from_slice(name);
+    if let Some(old) = count(names) {
+        out.extend_from_slice(body.get(names + 2 + 16 * old..)?);
+    }
+    out[1] = u8::try_from(out.len() - 2).ok()?;
+    Some(out)
 }
 
 /// What a person sees of a network's protection.
@@ -183,13 +228,20 @@ pub fn security(capability: u16, elements_of: &[u8]) -> Security {
         return Security::Other;
     };
     let has = |akm: u32| rsn.akms.contains(&akm);
-    match (has(AKM_PSK) || has(AKM_PSK_SHA256), has(AKM_SAE)) {
+    let psk = has(AKM_PSK) || has(AKM_PSK_SHA256) || has(AKM_FT_PSK);
+    match (psk, has(AKM_SAE) || has(AKM_FT_SAE)) {
         (true, true) => Security::Wpa2Wpa3,
         (true, false) => Security::Wpa2,
         (false, true) => Security::Wpa3,
         _ if has(AKM_OWE) => Security::EnhancedOpen,
-        // 802.1X, the same with SHA-256, Suite B, Suite B with 192 bits, and SHA-384.
-        _ if [1, 5, 11, 12, 23].iter().any(|kind| has(OUI | kind)) => Security::Enterprise,
+        // 802.1X, the same with SHA-256, Suite B, Suite B with 192 bits, and SHA-384. The
+        // others are their forms for a fast transition.
+        _ if [1, 5, 11, 12, 23, 3, 13, 22]
+            .iter()
+            .any(|kind| has(OUI | kind)) =>
+        {
+            Security::Enterprise
+        }
         _ => Security::Other,
     }
 }
@@ -199,6 +251,11 @@ pub fn security(capability: u16, elements_of: &[u8]) -> Security {
 pub struct Abilities {
     pub ciphers: Vec<u32>,
     pub sae: bool,
+    /// We take the steps of joining, so we can make a fast transition. Without it the kinds
+    /// of protection for that are taken only where there is no other.
+    pub fast: bool,
+    /// SAE in the form for a fast transition.
+    pub ft_sae: bool,
 }
 
 /// How we will talk to one access point.
@@ -212,6 +269,8 @@ pub struct Plan {
     pub management: Option<u32>,
     /// SAE by hashing to the element.
     pub hashed: bool,
+    /// The mobility domain and its policy, if the AKM is one for a fast transition.
+    pub mobility: Option<[u8; 3]>,
     /// The elements of our association request, which the 4-way handshake repeats.
     pub elements: Vec<u8>,
 }
@@ -243,6 +302,7 @@ pub fn plan(
             group: 0,
             management: None,
             hashed: false,
+            mobility: None,
             elements: Vec::new(),
         });
     }
@@ -273,21 +333,28 @@ pub fn plan(
     let h2e = find(elements_of, RSNX).and_then(<[u8]>::first).is_some_and(|octet| octet & RSNX_H2E != 0)
         // Supported rates, and the extended ones.
         || [1, 50].iter().any(|number| find(elements_of, *number).is_some_and(|rates| rates.contains(&SELECTOR_H2E_ONLY)));
-    let sae = rsn.akms.contains(&AKM_SAE)
-        && card.sae
-        && protected
-        && !crate::crypto::is_raw_psk(password);
-    let akm = if sae {
-        AKM_SAE
-    } else if sae_only {
-        return Err(PlanError::Card);
-    } else if rsn.akms.contains(&AKM_PSK_SHA256) {
-        AKM_PSK_SHA256
-    } else if rsn.akms.contains(&AKM_PSK) {
-        AKM_PSK
+    let takes_sae = card.sae && protected && !crate::crypto::is_raw_psk(password);
+    let mobility: Option<[u8; 3]> =
+        find(elements_of, MOBILITY_DOMAIN).and_then(|body| body.try_into().ok());
+    let order = if card.fast {
+        [AKM_FT_SAE, AKM_SAE, AKM_FT_PSK, AKM_PSK_SHA256, AKM_PSK]
     } else {
-        return Err(PlanError::Card);
+        [AKM_SAE, AKM_FT_SAE, AKM_PSK_SHA256, AKM_PSK, AKM_FT_PSK]
     };
+    let akm = order
+        .into_iter()
+        .find(|akm| {
+            rsn.akms.contains(akm)
+                && match *akm {
+                    AKM_SAE => takes_sae,
+                    AKM_FT_SAE => takes_sae && card.ft_sae && mobility.is_some(),
+                    AKM_FT_PSK => !sae_only && mobility.is_some(),
+                    _ => !sae_only,
+                }
+        })
+        .ok_or(PlanError::Card)?;
+    let sae = is_sae(Some(akm));
+    let mobility = mobility.filter(|_| matches!(akm, AKM_FT_SAE | AKM_FT_PSK));
     if management.is_none() && rsn.capabilities & MFP_REQUIRED != 0 {
         return Err(PlanError::Card);
     }
@@ -312,6 +379,10 @@ pub fn plan(
     }
     let mut elements = vec![RSN, body.len() as u8];
     elements.append(&mut body);
+    if let Some(mobility) = mobility {
+        elements.extend_from_slice(&[MOBILITY_DOMAIN, 3]);
+        elements.extend_from_slice(&mobility);
+    }
     if hashed {
         elements.extend_from_slice(&[RSNX, 1, RSNX_H2E]);
     }
@@ -321,6 +392,7 @@ pub fn plan(
         group: rsn.group,
         management,
         hashed,
+        mobility,
         elements,
     })
 }
@@ -349,6 +421,7 @@ pub mod tests {
         Abilities {
             ciphers: vec![CIPHER_TKIP, CIPHER_CCMP_128, CIPHER_BIP_CMAC_128],
             sae: true,
+            ..Abilities::default()
         }
     }
 
@@ -392,7 +465,10 @@ pub mod tests {
         assert_eq!(of(&[AKM_PSK]), Security::Wpa2);
         assert_eq!(of(&[AKM_SAE]), Security::Wpa3);
         assert_eq!(of(&[AKM_PSK, AKM_SAE]), Security::Wpa2Wpa3);
+        assert_eq!(of(&[AKM_FT_PSK]), Security::Wpa2);
+        assert_eq!(of(&[AKM_FT_SAE, AKM_PSK]), Security::Wpa2Wpa3);
         assert_eq!(of(&[AKM_8021X]), Security::Enterprise);
+        assert_eq!(of(&[OUI | 3]), Security::Enterprise);
         assert_eq!(of(&[AKM_OWE]), Security::EnhancedOpen);
         assert_eq!(of(&[OUI | 99]), Security::Other);
     }
@@ -443,6 +519,70 @@ pub mod tests {
     }
 
     #[test]
+    fn the_kinds_for_a_fast_transition() {
+        let all = [AKM_PSK, AKM_FT_PSK, AKM_SAE, AKM_FT_SAE];
+        let taken = |akms: &[u32], domain: bool, card: &Abilities| {
+            let mut elements = rsn_of(&[CIPHER_CCMP_128], akms, MFP_CAPABLE);
+            if domain {
+                elements.extend_from_slice(&[MOBILITY_DOMAIN, 3, 0xa1, 0xb2, 1]);
+            }
+            let plan = plan(PRIVACY, &elements, card, Some("insert_password"), false);
+            plan.map(|plan| {
+                let said = find(&plan.elements, MOBILITY_DOMAIN);
+                assert_eq!(said, plan.mobility.as_ref().map(|domain| &domain[..]));
+                (plan.akm.unwrap(), plan.mobility)
+            })
+        };
+        let domain = Some([0xa1, 0xb2, 1]);
+        let fast = Abilities {
+            fast: true,
+            ft_sae: true,
+            ..card()
+        };
+        assert_eq!(taken(&all, true, &fast), Ok((AKM_FT_SAE, domain)));
+        assert_eq!(taken(&all[..2], true, &fast), Ok((AKM_FT_PSK, domain)));
+        // Without a domain there is no transition.
+        assert_eq!(taken(&all, false, &fast), Ok((AKM_SAE, None)));
+        assert_eq!(taken(&all[1..2], false, &fast), Err(PlanError::Card));
+        // A driver that joins by itself: only where there is no other.
+        let slow = Abilities {
+            fast: false,
+            ..fast.clone()
+        };
+        assert_eq!(taken(&all, true, &slow), Ok((AKM_SAE, None)));
+        assert_eq!(taken(&all[1..2], true, &slow), Ok((AKM_FT_PSK, domain)));
+        assert_eq!(taken(&all[3..], true, &slow), Ok((AKM_FT_SAE, domain)));
+        assert_eq!(taken(&all[3..], true, &card()), Err(PlanError::Card));
+    }
+
+    #[test]
+    fn a_name_of_a_key_goes_where_the_standard_has_it() {
+        let name = [9; 16];
+        let short = rsn_of(&[CIPHER_CCMP_128], &[AKM_FT_PSK], MFP_CAPABLE);
+        let named = with_pmkid(&short, &name).unwrap();
+        assert_eq!(named[2..short.len()], short[2..]);
+        assert_eq!(named[short.len()..], [&[1, 0], &name[..]].concat());
+        assert_eq!(Rsn::parse(&named[2..]).unwrap().pmkids, [name]);
+        // Another name gives way, and what follows stays.
+        let mut long = named;
+        long.extend_from_slice(&CIPHER_BIP_CMAC_256.to_be_bytes());
+        long[1] += 4;
+        let named = with_pmkid(&long, &[7; 16]).unwrap();
+        assert_eq!(named.len(), long.len());
+        let rsn = Rsn::parse(&named[2..]).unwrap();
+        assert_eq!(
+            (rsn.pmkids, rsn.group_management),
+            (vec![[7; 16]], CIPHER_BIP_CMAC_256)
+        );
+        // One without capabilities gets those that it means.
+        let mut bare = short[..short.len() - 2].to_vec();
+        bare[1] -= 2;
+        let named = with_pmkid(&bare, &name).unwrap();
+        assert_eq!(Rsn::parse(&named[2..]).unwrap().capabilities, 0);
+        assert_eq!(with_pmkid(&short[..9], &name), None);
+    }
+
+    #[test]
     fn hashing_to_the_element_when_the_access_point_says_so() {
         let mut elements = rsn_of(&[CIPHER_CCMP_128], &[AKM_SAE], MFP_CAPABLE | MFP_REQUIRED);
         assert!(
@@ -467,7 +607,7 @@ pub mod tests {
         let elements = rsn_of(&[CIPHER_CCMP_128], &[AKM_PSK], MFP_CAPABLE | MFP_REQUIRED);
         let without = Abilities {
             ciphers: vec![CIPHER_CCMP_128],
-            sae: true,
+            ..card()
         };
         assert_eq!(
             plan(PRIVACY, &elements, &without, Some("insert_password"), false),

@@ -66,6 +66,7 @@ mod attribute {
     pub const GROUP_SUITE: u16 = 74;
     pub const WPA_VERSIONS: u16 = 75;
     pub const AKM_SUITES: u16 = 76;
+    pub const RESPONSE_IE: u16 = 78;
     pub const PREVIOUS_BSSID: u16 = 79;
     pub const KEY: u16 = 80;
     pub const PMKID: u16 = 85;
@@ -97,6 +98,7 @@ const EXTENDED_CONTROL_PORT: usize = 26;
 const EXTENDED_SAE_OFFLOAD: usize = 38;
 const EXTENDED_CONTROL_PORT_STATUS: usize = 48;
 const AUTH_OPEN: u32 = 0;
+const AUTH_FT: u32 = 2;
 const AUTH_SAE: u32 = 4;
 /// The only ways to the password element that are allowed, enum nl80211_sae_pwe_mechanism.
 const PWE_HUNTING: u8 = 1;
@@ -105,6 +107,8 @@ const PWE_HASHED: u8 = 2;
 const AUTHENTICATION_FRAME: u16 = 0xb0;
 /// Its algorithm number for SAE.
 pub const ALGORITHM_SAE: u16 = 3;
+/// And for a fast transition.
+pub const ALGORITHM_FT: u16 = 2;
 /// enum nl80211_external_auth_action.
 pub const EXTERNAL_START: u32 = 0;
 const SCAN_FLUSH: u32 = 1 << 1;
@@ -198,6 +202,8 @@ pub struct Event {
     /// What the driver wants of us in `EXTERNAL_AUTH`, and for which access point.
     pub action: Option<u32>,
     pub bssid: Option<Mac>,
+    /// The elements of the association response, where there is no frame.
+    response: Vec<u8>,
 }
 
 impl Event {
@@ -216,6 +222,9 @@ impl Event {
             acknowledged: get(body, attribute::ACK).is_some(),
             action: get_u32(body, attribute::EXTERNAL_AUTH_ACTION),
             bssid: get(body, attribute::BSSID).and_then(|mac| mac.try_into().ok()),
+            response: get(body, attribute::RESPONSE_IE)
+                .unwrap_or_default()
+                .to_vec(),
         })
     }
 
@@ -224,6 +233,16 @@ impl Event {
         Some(u16::from_le_bytes(
             self.frame.get(24 + at..26 + at)?.try_into().ok()?,
         ))
+    }
+
+    /// The elements of an Authentication frame or an association response: both have three
+    /// numbers before them.
+    pub fn elements(&self) -> &[u8] {
+        if self.frame.is_empty() {
+            &self.response
+        } else {
+            self.frame.get(30..).unwrap_or_default()
+        }
     }
 
     /// The address at one of the three places of the header.
@@ -254,6 +273,8 @@ pub struct Join<'a> {
     pub interface: u32,
     pub bss: &'a Bss,
     pub plan: &'a Plan,
+    /// Those of the association request.
+    pub elements: &'a [u8],
     /// The access point of the same network that we come from.
     pub previous: Option<Mac>,
 }
@@ -306,9 +327,13 @@ impl Join<'_> {
             });
         if let Some(akm) = plan.akm {
             // The version is that of the kernel's enum nl80211_wpa_versions.
-            let version = if akm == ie::AKM_SAE { 1 << 2 } else { 1 << 1 };
+            let version = if ie::is_sae(Some(akm)) {
+                1 << 2
+            } else {
+                1 << 1
+            };
             all = all
-                .bytes(attribute::IE, &plan.elements)
+                .bytes(attribute::IE, self.elements)
                 .bytes(attribute::PAIRWISE_SUITES, &suites(&[plan.pairwise]))
                 .u32(attribute::GROUP_SUITE, plan.group)
                 .bytes(attribute::AKM_SUITES, &suites(&[akm]))
@@ -479,6 +504,17 @@ impl Wifi {
                 .base()
                 .u32(attribute::AUTH_TYPE, kind)
                 .maybe(sae, |all, data| all.bytes(attribute::AUTH_DATA, data)),
+        )
+    }
+
+    /// The first message of a fast transition: these elements.
+    pub fn authenticate_fast(&mut self, join: &Join, elements: &[u8]) -> io::Result<()> {
+        self.tell(
+            command::AUTHENTICATE,
+            &join
+                .base()
+                .u32(attribute::AUTH_TYPE, AUTH_FT)
+                .bytes(attribute::IE, elements),
         )
     }
 

@@ -2,7 +2,8 @@
 //! handshake, IEEE 802.11-2020 12.7.
 
 use crate::crypto::{aes_cmac, hmac_sha1, kdf_sha256, prf_sha1, same, unwrap};
-use crate::ie::{self, elements, find_whole};
+use crate::ft::{self, PointKey};
+use crate::ie::{self, elements, find_whole, with_pmkid};
 use crate::{sys, Mac};
 use zeroize::Zeroizing;
 
@@ -99,7 +100,7 @@ impl<'a> KeyFrame<'a> {
 fn descriptor_version(akm: u32) -> u16 {
     match akm {
         ie::AKM_PSK => 2,
-        ie::AKM_PSK_SHA256 => 3,
+        ie::AKM_PSK_SHA256 | ie::AKM_FT_PSK => 3,
         _ => 0,
     }
 }
@@ -174,11 +175,29 @@ fn derive(
     } else {
         kdf_sha256(pmk, label, &context, 32 + length)
     };
-    Ptk {
-        kck: Zeroizing::new(key[..16].try_into().expect("16 bytes")),
-        kek: Zeroizing::new(key[16..32].try_into().expect("16 bytes")),
-        tk: Zeroizing::new(key[32..].to_vec()),
+    Ptk::of(&key)
+}
+
+impl Ptk {
+    fn of(key: &[u8]) -> Self {
+        Self {
+            kck: Zeroizing::new(key[..16].try_into().expect("16 bytes")),
+            kek: Zeroizing::new(key[16..32].try_into().expect("16 bytes")),
+            tk: Zeroizing::new(key[32..].to_vec()),
+        }
     }
+}
+
+/// The lifetime in the key data, 9.4.2.48: the interval of this type, in seconds.
+fn key_lifetime(data: &[u8]) -> Option<u32> {
+    const KEY_LIFETIME: u8 = 2;
+    elements(data).find_map(|(number, body, _)| match (number, body) {
+        (ie::TIMEOUT_INTERVAL, [KEY_LIFETIME, value @ ..]) => {
+            let seconds = u32::from_le_bytes(value.try_into().ok()?);
+            (seconds != 0).then_some(seconds)
+        }
+        _ => None,
+    })
 }
 
 /// What the handshake wants done, in this order.
@@ -251,6 +270,15 @@ impl Reply {
     }
 }
 
+/// What a mobility domain adds to the handshake.
+struct Domain {
+    /// The access point's element, as in its beacon.
+    mobility: Vec<u8>,
+    /// The names of the two that hold the keys.
+    first: Vec<u8>,
+    second: Mac,
+}
+
 pub struct Supplicant {
     akm: u32,
     group: u32,
@@ -279,6 +307,9 @@ pub struct Supplicant {
     settled: bool,
     /// Our last second message went out unencrypted although we have a key.
     plain_second: bool,
+    domain: Option<Domain>,
+    /// How long the key of the mobility domain is good, in seconds.
+    lifetime: Option<u32>,
 }
 
 impl Supplicant {
@@ -310,7 +341,87 @@ impl Supplicant {
             answered: false,
             settled: false,
             plain_second: false,
+            domain: None,
+            lifetime: None,
         })
+    }
+
+    /// For an access point of a mobility domain. `answer`: the elements of its association
+    /// response.
+    pub fn in_domain(
+        plan: &ie::Plan,
+        point: &PointKey,
+        authenticator: Mac,
+        supplicant: Mac,
+        beacon: &[u8],
+        answer: &[u8],
+    ) -> Option<Self> {
+        let mut this = Self::new(plan, point.key.clone(), authenticator, supplicant, beacon)?;
+        this.their_rsn = with_pmkid(&this.their_rsn, &point.name)?;
+        let own = |number: u8| find_whole(&plan.elements, number);
+        let mobility = own(ie::MOBILITY_DOMAIN)?.to_vec();
+        this.own_elements = [
+            &with_pmkid(own(ie::RSN)?, &point.name)?[..],
+            &mobility,
+            // As the access point has it.
+            find_whole(answer, ie::FAST_TRANSITION)?,
+            own(ie::RSNX).unwrap_or_default(),
+        ]
+        .concat();
+        let (first, second) = ft::Element::find(answer)?.holders()?;
+        this.domain = Some(Domain {
+            mobility,
+            first: first.to_vec(),
+            second,
+        });
+        Some(this)
+    }
+
+    /// Begin with the keys of a fast transition, which had no handshake: the pairwise ones,
+    /// and the group keys in the access point's element.
+    pub fn take_over(&mut self, pairwise: &[u8], element: &ft::Element) -> Option<Vec<Action>> {
+        const GROUP: u8 = 2;
+        const MANAGEMENT: u8 = 4;
+        let ptk = Ptk::of(pairwise);
+        let open = |length: u8, wrapped: &[u8]| {
+            let mut key = unwrap(&ptk.kek, wrapped)?;
+            (key.len() >= length.into()).then(|| key.truncate(length.into()))?;
+            Some(key)
+        };
+        let mut keys = Vec::new();
+        let [index, _, length, rest @ ..] = element.part(GROUP)? else {
+            return None;
+        };
+        let (rsc, wrapped) = rest.split_at_checked(8)?;
+        keys.push((
+            self.data_key(*index, &open(*length, wrapped)?)?,
+            rsc[..6].try_into().ok()?,
+        ));
+        if self.management.is_some() {
+            let part = element.part(MANAGEMENT)?;
+            let [low, high, rest @ ..] = part else {
+                return None;
+            };
+            let (sequence, rest) = rest.split_at_checked(6)?;
+            let (length, wrapped) = rest.split_first()?;
+            let index = u16::from_le_bytes([*low, *high]);
+            keys.push((
+                self.management_key(index, &open(*length, wrapped)?)?,
+                sequence.try_into().ok()?,
+            ));
+        }
+        let mut actions = vec![Action::InstallPairwise(ptk.tk.clone())];
+        self.ptk = Some(ptk);
+        // Its answer had a MIC of this key.
+        self.settled = true;
+        self.install(keys, &mut actions);
+        actions.push(Action::Complete);
+        Some(actions)
+    }
+
+    /// How long the key of the mobility domain is good, if the access point said so.
+    pub fn lifetime(&self) -> Option<u32> {
+        self.lifetime
     }
 
     /// Whether the access point has had our second message and gave no third one: then
@@ -378,6 +489,16 @@ impl Supplicant {
     }
 
     fn ptk(&self, anonce: &[u8; 32], snonce: &[u8; 32]) -> Ptk {
+        if self.domain.is_some() {
+            return Ptk::of(&ft::pairwise(
+                &self.pmk,
+                snonce,
+                anonce,
+                &self.authenticator,
+                &self.supplicant,
+                self.pairwise_length,
+            ));
+        }
         derive(
             self.akm,
             &self.pmk,
@@ -435,6 +556,16 @@ impl Supplicant {
             || rsnx != self.their_rsnx.as_deref()
         {
             return Err(KeyError::Downgrade);
+        }
+        if let Some(domain) = &self.domain {
+            let holders = ft::Element::find(&data);
+            let holders = holders.as_ref().and_then(ft::Element::holders);
+            if find_whole(&data, ie::MOBILITY_DOMAIN) != Some(&domain.mobility[..])
+                || holders != Some((&domain.first[..], domain.second))
+            {
+                return Err(KeyError::Downgrade);
+            }
+            self.lifetime = key_lifetime(&data);
         }
         let keys = self.group_keys(&data, &frame.rsc)?;
         if !keys.iter().any(|(key, _)| !key.management) {
@@ -526,6 +657,33 @@ impl Supplicant {
         }
     }
 
+    fn data_key(&self, index: u8, key: &[u8]) -> Option<GroupKey> {
+        if group_key_length(self.group) != Some(key.len()) {
+            return None;
+        }
+        let mut key = Zeroizing::new(key.to_vec());
+        if self.group == ie::CIPHER_TKIP {
+            // The key has the access point's transmit MIC key first. The kernel takes ours
+            // for transmitting first, and we only receive.
+            let (transmit, receive) = key[16..].split_at_mut(8);
+            transmit.swap_with_slice(receive);
+        }
+        Some(GroupKey {
+            management: false,
+            index: index & 3,
+            key,
+        })
+    }
+
+    fn management_key(&self, index: u16, key: &[u8]) -> Option<GroupKey> {
+        let length = self.management.and_then(management_key_length)?;
+        (key.len() == length && (4..=5).contains(&index)).then(|| GroupKey {
+            management: true,
+            index: index as u8,
+            key: Zeroizing::new(key.to_vec()),
+        })
+    }
+
     /// The group keys in the key data, 12.7.2.
     fn group_keys(&self, data: &[u8], rsc: &[u8; 8]) -> Result<Vec<(GroupKey, [u8; 6])>, KeyError> {
         const WRONG: KeyError = KeyError::Ignored("a group key of the wrong size");
@@ -536,37 +694,14 @@ impl Supplicant {
             }
             match body {
                 [0x00, 0x0f, 0xac, 1, index, _, key @ ..] => {
-                    if group_key_length(self.group) != Some(key.len()) {
-                        return Err(WRONG);
-                    }
-                    let mut key = Zeroizing::new(key.to_vec());
-                    if self.group == ie::CIPHER_TKIP {
-                        // The key has the access point's transmit MIC key first. The
-                        // kernel takes ours for transmitting first, and we only receive.
-                        let (transmit, receive) = key[16..].split_at_mut(8);
-                        transmit.swap_with_slice(receive);
-                    }
-                    let key = GroupKey {
-                        management: false,
-                        index: index & 3,
-                        key,
-                    };
+                    let key = self.data_key(*index, key).ok_or(WRONG)?;
                     keys.push((key, rsc[..6].try_into().expect("6 of 8 bytes")));
                 }
-                [0x00, 0x0f, 0xac, 9, low, high, rest @ ..] => {
-                    let Some(length) = self.management.and_then(management_key_length) else {
-                        continue;
-                    };
+                [0x00, 0x0f, 0xac, 9, low, high, rest @ ..] if self.management.is_some() => {
+                    let (sequence, key) = rest.split_at_checked(6).ok_or(WRONG)?;
                     let index = u16::from_le_bytes([*low, *high]);
-                    if rest.len() != 6 + length || !(4..=5).contains(&index) {
-                        return Err(WRONG);
-                    }
-                    let key = GroupKey {
-                        management: true,
-                        index: index as u8,
-                        key: Zeroizing::new(rest[6..].to_vec()),
-                    };
-                    keys.push((key, rest[..6].try_into().expect("6 bytes")));
+                    let key = self.management_key(index, key).ok_or(WRONG)?;
+                    keys.push((key, sequence.try_into().expect("6 bytes")));
                 }
                 _ => {}
             }
@@ -709,6 +844,7 @@ mod tests {
         let card = Abilities {
             ciphers: vec![ie::CIPHER_CCMP_128, ie::CIPHER_BIP_CMAC_128],
             sae: true,
+            ..Abilities::default()
         };
         let plan = ie::plan(0x10, &beacon, &card, Some(password), false).unwrap();
         let igtk = plan.management.map(|_| (4, [0x33; 16]));
@@ -1018,5 +1154,73 @@ mod tests {
             keys[0].0.key.to_vec(),
             [[1; 16].as_slice(), &[3; 8], &[2; 8]].concat()
         );
+    }
+
+    #[test]
+    fn the_handshake_in_a_mobility_domain() {
+        const MASTER: [u8; 32] = [0x11; 32];
+        for akm in [ie::AKM_FT_PSK, ie::AKM_FT_SAE] {
+            let mobility = [ie::MOBILITY_DOMAIN, 3, 0xa1, 0xb2, 0];
+            let mut beacon = rsn_of(&[ie::CIPHER_CCMP_128], &[akm], MFP_CAPABLE);
+            beacon.extend_from_slice(&mobility);
+            let card = Abilities {
+                ciphers: vec![ie::CIPHER_CCMP_128, ie::CIPHER_BIP_CMAC_128],
+                sae: true,
+                fast: true,
+                ft_sae: true,
+            };
+            let plan = ie::plan(0x10, &beacon, &card, Some("insert_password"), false).unwrap();
+            // The association response: no nonces and no MIC, and the names.
+            let mut element = vec![ie::FAST_TRANSITION, 82 + 8 + 5];
+            element.extend_from_slice(&[0; 82]);
+            element.extend_from_slice(&[1, 6]);
+            element.extend_from_slice(&AP);
+            element.extend_from_slice(&[3, 3, b'a', b'p', b'1']);
+            let answer = [&mobility[..], &element].concat();
+            let enter =
+                |answer: &[u8]| ft::enter(&MASTER, &plan, b"home", AP, STATION, &beacon, answer);
+            assert!(enter(&mobility).is_none() && enter(&element).is_none());
+            let (key, mut supplicant) = enter(&answer).unwrap();
+            let point = key.point_key(&AP, &STATION);
+
+            let anonce = [7; 32];
+            let first = build(akm, None, PAIRWISE | ACK, 16, 1, &anonce, &[0; 8], &[]);
+            let actions = supplicant.receive(&first).unwrap();
+            let second = KeyFrame::parse(sent(&actions)).unwrap();
+            let bytes = ft::pairwise(&point.key, &second.nonce, &anonce, &AP, &STATION, 16);
+            let ptk = Ptk::of(&bytes);
+            assert!(second.mic_is_right(akm, &ptk.kck));
+            let own = with_pmkid(find_whole(&plan.elements, ie::RSN).unwrap(), &point.name);
+            assert_eq!(second.data, [&own.unwrap()[..], &answer].concat());
+
+            let rsn = with_pmkid(find_whole(&beacon, ie::RSN).unwrap(), &point.name).unwrap();
+            let mut named = element.clone();
+            *named.last_mut().unwrap() = b'2';
+            let mut third = |element: &[u8], replay| {
+                let mut data = [&rsn[..], &mobility, element].concat();
+                data.extend_from_slice(&[ie::TIMEOUT_INTERVAL, 5, 1, 0xe8, 3, 0, 0]);
+                data.extend_from_slice(&[ie::TIMEOUT_INTERVAL, 5, 2, 0x10, 0x27, 0, 0]);
+                data.extend_from_slice(&[ie::VENDOR, 22, 0x00, 0x0f, 0xac, 1, 1, 0]);
+                data.extend_from_slice(&[0x22; 16]);
+                data.push(ie::VENDOR);
+                data.resize(data.len().next_multiple_of(8), 0);
+                supplicant.receive(&build(
+                    akm,
+                    Some(&ptk.kck),
+                    PAIRWISE | INSTALL | ACK | MIC | SECURE | ENCRYPTED,
+                    16,
+                    replay,
+                    &anonce,
+                    &[0; 8],
+                    &wrap(&ptk.kek, &data).unwrap(),
+                ))
+            };
+            // Another holder of the key than in the association response.
+            assert_eq!(third(&named, 2), Err(KeyError::Downgrade));
+            let actions = third(&element, 3).unwrap();
+            assert!(actions.contains(&Action::InstallPairwise(ptk.tk.clone())));
+            assert_eq!(actions.last(), Some(&Action::Complete));
+            assert_eq!(supplicant.lifetime(), Some(10_000));
+        }
     }
 }
