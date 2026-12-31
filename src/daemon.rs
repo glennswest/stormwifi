@@ -367,11 +367,11 @@ impl Daemon {
                 self.find_interfaces(now);
                 continue;
             }
-            self.to_station(&event, now);
+            self.tell_station(&event, now);
         }
     }
 
-    fn to_station(&mut self, event: &KernelEvent, now: Instant) {
+    fn tell_station(&mut self, event: &KernelEvent, now: Instant) {
         for station in self
             .stations
             .iter_mut()
@@ -386,7 +386,7 @@ impl Daemon {
         match self.system.wifi.own_events() {
             Ok(events) => {
                 for event in events {
-                    self.to_station(&event, now);
+                    self.tell_station(&event, now);
                 }
             }
             // The times that each step has find out what went wrong.
