@@ -87,6 +87,7 @@ password, the details, a known network, a hidden one, both switches, and forgett
 built from the commit that `settings/Cargo.toml` names, with `test/window/wifi_window.rs` put into
 it, because its window can be tested only from inside. It finds the page as installed, and clicks
 and types at the window, which is drawn without a screen: Wayland and the desktop are not in it.
-The pictures it takes come out of the build in `guest-out/pictures`.
+The pictures it takes come out of the build in `guest-out/pictures`. The switches are those of
+every radio in the machine, so the guest starts the hidden network's access point again after each.
 
 The radios are simulated: neither says anything about a real card, its driver or its firmware.

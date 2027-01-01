@@ -1115,8 +1115,12 @@ fn settings_page(lab: &mut Lab) -> Result<()> {
 /// (test/window/wifi_window.rs). The window is the app's own, drawn without a screen.
 fn settings_window(lab: &mut Lab) -> Result<()> {
     lab.points[0].start("lab-wpa2", WPA2)?;
-    lab.points[1].start("lab-attic", &format!("{WPA3}\nignore_broadcast_ssid=1"))?;
-    let output = Command::new("/bin/settings-window")
+    let attic = format!("{WPA3}\nignore_broadcast_ssid=1");
+    lab.points[1].start("lab-attic", &attic)?;
+    // To a file: a pipe that nobody empties would hold it up.
+    let path = "/run/settings-window.log";
+    let log = fs::File::create(path).at(path)?;
+    let mut window = Command::new("/bin/settings-window")
         .args([
             "--exact",
             "app::wifi_window::the_page_is_used",
@@ -1126,13 +1130,36 @@ fn settings_window(lab: &mut Lab) -> Result<()> {
         .env("STORMWIFI_PICTURES", "/var/lib/pictures")
         .env("STORMWIFI_PASSWORD", PASSWORD)
         .env("STORMWIFI_WRONG_PASSWORD", OTHER)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(log.try_clone().at(path)?)
+        .stderr(log)
+        .spawn()
         .at("settings-window")?;
-    let text = [output.stdout, output.stderr].concat();
-    let text = String::from_utf8_lossy(&text);
+    // The switches are those of every radio in this machine, and hostapd does not come back
+    // by itself: the access point of the network that joins by itself is started again.
+    let hidden = &mut lab.points[1];
+    let ended = loop {
+        if let Some(ended) = window.try_wait().at("settings-window")? {
+            break ended;
+        }
+        let back = hidden.log().contains("INTERFACE-DISABLED")
+            && self::status().is_ok_and(|status| status.state != State::Blocked);
+        let started = if back {
+            hidden.start("lab-attic", &attic)
+        } else {
+            Ok(())
+        };
+        if started.is_err() {
+            let _ = window.kill();
+            let _ = window.wait();
+            return started;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    let text = fs::read_to_string(path).at(path)?;
     // A name that no test has would pass as well.
-    ensure(output.status.success() && text.contains("1 passed"), || {
-        format!("{}: {text}", output.status)
+    ensure(ended.success() && text.contains("1 passed"), || {
+        format!("{ended}: {text}")
     })?;
     for (point, ssid, akm) in [(0, "lab-wpa2", AKM_PSK), (1, "lab-attic", AKM_SAE)] {
         ensure(lab.points[point].log().contains("AP-STA-CONNECTED"), || {
