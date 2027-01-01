@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.3.0] - 2027-01-01
+
 ### 2026-12-31
 - **fix:** the Wi-Fi page is for version 0.2 of the page API. The finished Settings app does not load a page for 0.1, so the page of the packages before was missing there (#3).
 - **fix:** the Wi-Fi page brings its own icons for the signal. No icon theme had them, so Settings showed none (#3).

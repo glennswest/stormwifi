@@ -527,7 +527,7 @@ dependencies = [
 
 [[package]]
 name = "stormwifi"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aes",
  "aes-kw",
@@ -546,7 +546,7 @@ dependencies = [
 
 [[package]]
 name = "stormwifi-guest"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libc",
  "serde_json",
@@ -555,7 +555,7 @@ dependencies = [
 
 [[package]]
 name = "stormwifi-settings"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde_json",
  "stormsettings-api",
